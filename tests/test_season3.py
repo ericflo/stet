@@ -6746,15 +6746,16 @@ def test_review37_rocm_visible_devices_child_env_and_bench_token(corpus, monkeyp
     assert run_cpu.status == "ok", run_cpu.log_tail
     assert _parse_child_env(run_cpu.log_tail)["ROCR_VISIBLE_DEVICES"] == "2,1"
 
-    # 3. Nested ROCR_VISIBLE_DEVICES=2,1,0 + HIP_VISIBLE_DEVICES=2,0 resolves directly to single physical ROCR card.
+    # 3. Nested ROCR_VISIBLE_DEVICES=2,1,0 + HIP_VISIBLE_DEVICES=2,0 resolves directly to single physical ROCR card
+    #    while preserving explicit HIP_VISIBLE_DEVICES=0 so ROCm HIP never falls back to CUDA_VISIBLE_DEVICES.
     monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "2,1,0")
     monkeypatch.setenv("HIP_VISIBLE_DEVICES", "2,0")
     run_n0 = run_editor(bundle, "python curator.py", corpus, rnd, scale, tmp_path / "w-nest-0", 30, sandbox="none", gpu=0)
     assert run_n0.status == "ok", run_n0.log_tail
-    assert _parse_child_env(run_n0.log_tail) == {"CUDA_VISIBLE_DEVICES": None, "HIP_VISIBLE_DEVICES": None, "ROCR_VISIBLE_DEVICES": "0"}
+    assert _parse_child_env(run_n0.log_tail) == {"CUDA_VISIBLE_DEVICES": None, "HIP_VISIBLE_DEVICES": "0", "ROCR_VISIBLE_DEVICES": "0"}
     run_n1 = run_editor(bundle, "python curator.py", corpus, rnd, scale, tmp_path / "w-nest-1", 30, sandbox="none", gpu=1)
     assert run_n1.status == "ok", run_n1.log_tail
-    assert _parse_child_env(run_n1.log_tail) == {"CUDA_VISIBLE_DEVICES": None, "HIP_VISIBLE_DEVICES": None, "ROCR_VISIBLE_DEVICES": "2"}
+    assert _parse_child_env(run_n1.log_tail) == {"CUDA_VISIBLE_DEVICES": None, "HIP_VISIBLE_DEVICES": "0", "ROCR_VISIBLE_DEVICES": "2"}
 
     # 4. Out-of-range and empty ROCR masks fail cleanly (including mixed empty ROCR + non-empty HIP).
     monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
@@ -6836,4 +6837,118 @@ def test_review37_rocm_visible_devices_child_env_and_bench_token(corpus, monkeyp
         "CUDA_VISIBLE_DEVICES": "1",
         "ROCR_VISIBLE_DEVICES": "1",
         "HIP_VISIBLE_DEVICES": "0",
+    }
+
+
+def test_review38_rocm_nested_hip_with_empty_cuda_fallback(corpus, monkeypatch, tmp_path):
+    """Review 38 P2 #6: On ROCm with ROCR_VISIBLE_DEVICES=0, HIP_VISIBLE_DEVICES=0, and
+    CUDA_VISIBLE_DEVICES='', narrowing the ROCr mask MUST preserve HIP_VISIBLE_DEVICES=0 so HIP
+    does not fall back to CUDA_VISIBLE_DEVICES='' and leave PyTorch in the child with 0 GPUs."""
+    import json as _json
+
+    from stet import runner
+    from stet.runner import run_editor
+    from stet.spec import practice_round
+
+    s3 = load_season("s3")
+    rnd = practice_round(s3, 0)
+    scale = s3.scale("nano")
+
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    (bundle / "curator.py").write_text(
+        "import json, os\n"
+        "from stet.curator import Task\n"
+        "rocr = os.environ.get('ROCR_VISIBLE_DEVICES')\n"
+        "hip = os.environ.get('HIP_VISIBLE_DEVICES')\n"
+        "cuda = os.environ.get('CUDA_VISIBLE_DEVICES')\n"
+        "# Mirror AMD ROCm/HIP resolution: ROCR filters first, then HIP (falling back to CUDA if HIP unset).\n"
+        "def _parts(v): return [p.strip() for p in v.split(',') if p.strip()] if v is not None else None\n"
+        "r_list = _parts(rocr)\n"
+        "h_eff = _parts(hip) if hip is not None else _parts(cuda)\n"
+        "if r_list == [] or h_eff == []:\n"
+        "    rocm_visible = []\n"
+        "elif r_list is not None and h_eff is not None:\n"
+        "    rocm_visible = [r_list[int(h)] for h in h_eff if h.isdigit() and int(h) < len(r_list)]\n"
+        "elif r_list is not None:\n"
+        "    rocm_visible = r_list\n"
+        "elif h_eff is not None:\n"
+        "    rocm_visible = h_eff\n"
+        "else:\n"
+        "    rocm_visible = ['0']\n"
+        "torch_count = None\n"
+        "torch_hip = None\n"
+        "try:\n"
+        "    import torch\n"
+        "    torch_hip = getattr(torch.version, 'hip', None)\n"
+        "    torch_count = int(torch.cuda.device_count())\n"
+        "except Exception:\n"
+        "    pass\n"
+        "print('CHILD_ROCM', json.dumps({\n"
+        "    'ROCR_VISIBLE_DEVICES': rocr,\n"
+        "    'HIP_VISIBLE_DEVICES': hip,\n"
+        "    'CUDA_VISIBLE_DEVICES': cuda,\n"
+        "    'rocm_visible': rocm_visible,\n"
+        "    'torch_hip': torch_hip,\n"
+        "    'torch_count': torch_count,\n"
+        "}))\n"
+        "Task.from_env().write([0])\n"
+    )
+
+    def _parse_child(log_tail: str) -> dict:
+        for line in log_tail.splitlines():
+            if line.startswith("CHILD_ROCM "):
+                return _json.loads(line[len("CHILD_ROCM "):])
+        raise AssertionError(f"CHILD_ROCM missing from log_tail:\n{log_tail}")
+
+    monkeypatch.delenv("CUDA_DEVICE_ORDER", raising=False)
+    monkeypatch.setattr(runner, "_gpu_total", {})
+
+    # 1. Exact Radeon 8060S repro: ROCR_VISIBLE_DEVICES=0, HIP_VISIBLE_DEVICES=0, CUDA_VISIBLE_DEVICES=""
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    parent_rocm_count = None
+    try:
+        import torch
+
+        if getattr(torch.version, "hip", None):
+            parent_rocm_count = int(torch.cuda.device_count())
+    except Exception:
+        pass
+
+    run0 = run_editor(bundle, "python curator.py", corpus, rnd, scale, tmp_path / "w-r38-0", 30, sandbox="none", gpu=0)
+    assert run0.status == "ok", run0.log_tail
+    res0 = _parse_child(run0.log_tail)
+    assert res0["ROCR_VISIBLE_DEVICES"] == "0", res0
+    assert res0["HIP_VISIBLE_DEVICES"] == "0", res0
+    assert res0["CUDA_VISIBLE_DEVICES"] == "", res0
+    assert res0["rocm_visible"] == ["0"], res0
+    if parent_rocm_count is not None and parent_rocm_count > 0:
+        assert res0["torch_count"] == 1, f"ROCm child PyTorch saw {res0['torch_count']} GPUs, expected 1: {res0}"
+
+    # 2. Multi-card nested ROCR + HIP with empty CUDA_VISIBLE_DEVICES="" preserves HIP_VISIBLE_DEVICES=0!
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "2,1,0")
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "2,0")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    run_m0 = run_editor(bundle, "python curator.py", corpus, rnd, scale, tmp_path / "w-r38-m0", 30, sandbox="none", gpu=0)
+    assert run_m0.status == "ok", run_m0.log_tail
+    res_m0 = _parse_child(run_m0.log_tail)
+    assert res_m0["ROCR_VISIBLE_DEVICES"] == "0" and res_m0["HIP_VISIBLE_DEVICES"] == "0" and res_m0["CUDA_VISIBLE_DEVICES"] == ""
+    assert res_m0["rocm_visible"] == ["0"]
+
+    run_m1 = run_editor(bundle, "python curator.py", corpus, rnd, scale, tmp_path / "w-r38-m1", 30, sandbox="none", gpu=1)
+    assert run_m1.status == "ok", run_m1.log_tail
+    res_m1 = _parse_child(run_m1.log_tail)
+    assert res_m1["ROCR_VISIBLE_DEVICES"] == "2" and res_m1["HIP_VISIBLE_DEVICES"] == "0" and res_m1["CUDA_VISIBLE_DEVICES"] == ""
+    assert res_m1["rocm_visible"] == ["2"]
+
+    # 3. Contrast: when HIP_VISIBLE_DEVICES is UNSET and CUDA_VISIBLE_DEVICES="", parent already exposes
+    #    0 HIP GPUs -> child MUST NOT fabricate HIP_VISIBLE_DEVICES="0".
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "0")
+    monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    assert runner.one_gpu({"ROCR_VISIBLE_DEVICES": "0", "CUDA_VISIBLE_DEVICES": ""}, index=0) == {
+        "CUDA_VISIBLE_DEVICES": "",
+        "ROCR_VISIBLE_DEVICES": "0",
     }

@@ -14312,3 +14312,1080 @@ func TestReview37ExaminerBillingUpgradeFreshnessAndTeardown(t *testing.T) {
 		}
 	})
 }
+
+func TestReview38LedgerMigrationPendingRentCredentialCrashAndPerDayBilling(t *testing.T) {
+	t.Run("p1_1_upgrade_from_edaaa08_directly_and_via_31016d2", func(t *testing.T) {
+		day1 := time.Date(2026, 11, 27, 23, 0, 0, 0, time.UTC)
+		day2 := time.Date(2026, 11, 28, 1, 0, 0, 0, time.UTC)
+		d1s, d2s := startOfDay(day1).Unix(), startOfDay(day2).Unix()
+
+		makeFixture := func(handle string, via31016d2 bool) string {
+			if !via31016d2 {
+				// Direct edaaa08 ledger: dated_transfer has Day 2, transfer_charges lacks `"dated": true`.
+				return fmt.Sprintf(`{
+  "pods": {
+    "vast:993800": {
+      "id": "993800", "market": "vast", "handle": %q, "gpu": "RTX 4090", "cost": 0.05,
+      "observed_transfer_cost": 2.0, "transfer_observed": true,
+      "observed_transfer_down": 2.0, "transfer_down_observed": true,
+      "transfer_charges": [{"at": "2026-11-28T00:00:00Z", "amount": 2.0, "dir": "down"}],
+      "dated_transfer": {"2026-11-28": {"down": 2.0}},
+      "start": "2026-11-27T23:00:00Z", "alive": "2026-11-28T00:30:00Z"
+    }
+  },
+  "dated_charges": {"vast:993800": {"2026-11-28": {"down": 2.0}}}
+}`, handle)
+			}
+			// Ledger already processed by intermediate commit 31016d2:
+			// dated_transfer has BOTH Day 1 ($2) and Day 2 ($2) and observed_transfer_down=$4,
+			// but transfer_charges ONLY has Day 1 ($2, dated=true) because 31016d2 absorbed Day 2 onto Day 1!
+			return fmt.Sprintf(`{
+  "pods": {
+    "vast:993800": {
+      "id": "993800", "market": "vast", "handle": %q, "gpu": "RTX 4090", "cost": 0.05,
+      "observed_transfer_cost": 4.0, "transfer_observed": true,
+      "observed_transfer_down": 4.0, "transfer_down_observed": true,
+      "transfer_charges": [{"at": "2026-11-27T23:00:00Z", "amount": 2.0, "dir": "down", "dated": true}],
+      "dated_transfer": {"2026-11-27": {"down": 2.0}, "2026-11-28": {"down": 2.0}},
+      "start": "2026-11-27T23:00:00Z", "alive": "2026-11-28T00:30:00Z"
+    }
+  },
+  "dated_charges": {"vast:993800": {"2026-11-27": {"down": 2.0}, "2026-11-28": {"down": 2.0}}}
+}`, handle)
+		}
+
+		for _, tc := range []struct {
+			name       string
+			via31016d2 bool
+		}{
+			{name: "direct_edaaa08", via31016d2: false},
+			{name: "via_31016d2", via31016d2: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var rentCalls atomic.Int32
+				rp, st := newFakeRunPod(t), newFakeStet(t)
+				f, _ := testFleet(t, rp, st, 2)
+				handle := f.keys[0].Handle
+				if err := os.WriteFile(filepath.Join(f.o.Home, "fleet.json"), []byte(makeFixture(handle, tc.via31016d2)), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				// Even BEFORE any network poll (while Alive is 00:30Z -> $0.025 compute today), the loaded
+				// 31016d2 ledger MUST already include Day 2's $2.00 invoice ($2.025 today, $4.075 lifetime)!
+				if tc.via31016d2 {
+					lPre, err := f.readLedger()
+					if err != nil {
+						t.Fatal(err)
+					}
+					recPre := lPre.Pods["vast:993800"]
+					if gotPre := recPre.dollarsBetween(startOfDay(day2), day2); math.Abs(gotPre-2.025) > 1e-4 {
+						t.Fatalf("pre-poll 31016d2 ledger Today want $2.025, got $%.4f", gotPre)
+					}
+					if gotLife := recPre.dollarsBetween(startOfDay(day1), day2); math.Abs(gotLife-4.075) > 1e-4 {
+						t.Fatalf("pre-poll 31016d2 ledger lifetime want $4.075, got $%.4f", gotLife)
+					}
+				}
+				vastSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.Method == "GET" && r.URL.Path == "/api/v1/instances/":
+						_, _ = w.Write([]byte(fmt.Sprintf(
+							`{"instances":[{"id":993800,"label":%q,"actual_status":"running","intended_status":"running","cur_state":"running","gpu_name":"RTX 4090","dph_base":0.05,"dph_total":0.05,"disk_space":80,"inet_down_cost":0,"start_date":%d}],"next_token":null}`,
+							handle, day1.Unix(),
+						)))
+					case r.Method == "GET" && r.URL.Path == "/api/v0/charges":
+						sf := r.URL.Query().Get("select_filters")
+						switch {
+						case strings.Contains(sf, strconv.FormatInt(d1s, 10)):
+							_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"results":[{"day":%d,"type":"instance","source":"instance-993800","items":[{"type":"bwd","amount":2.00}]}]}`, d1s)))
+						case strings.Contains(sf, strconv.FormatInt(d2s, 10)):
+							_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"results":[{"day":%d,"type":"instance","source":"instance-993800","items":[{"type":"bwd","amount":2.00}]}]}`, d2s)))
+						default:
+							_, _ = w.Write([]byte(`{"success":true,"results":[]}`))
+						}
+					case r.Method == "POST" && r.URL.Path == "/api/v0/bundles/":
+						_, _ = w.Write([]byte(`{"offers":[{"id":773800,"gpu_name":"RTX 4090","num_gpus":1,"gpu_ram":24576,"cpu_cores_effective":8,"cpu_ram":32768,"disk_space":200,"inet_down":1000,"inet_up":1000,"inet_down_cost":0,"inet_up_cost":0,"dph_total":0.20,"dph_base":0.20,"storage_cost":0,"verified":true,"rentable":true,"rented":false,"reliability2":0.99,"cuda_max_good":12.6}]}`))
+					case r.Method == "PUT" && strings.HasPrefix(r.URL.Path, "/api/v0/asks/"):
+						rentCalls.Add(1)
+						_, _ = w.Write([]byte(`{"success":true,"new_contract":883800}`))
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer vastSrv.Close()
+				vm := newVast(vastSrv.URL, "vast-key")
+				vm.a.sleep = func(context.Context, time.Duration) error { return nil }
+				f.now = func() time.Time { return day2 }
+				f.o.MaxWorkers = 4
+				f.o.MaxHourly = 5.0
+				f.o.DailyBudget = 1.00
+				f.markets = []Market{vm}
+				if err := (&Arming{Armed: map[string]Armed{"vast": {At: 1}}}).save(f.o.Home); err != nil {
+					t.Fatal(err)
+				}
+				// Repeated successful polls MUST preserve $2.05 today, $4.10 lifetime, and block creates!
+				for poll := 1; poll <= 2; poll++ {
+					v, err := f.look(context.Background())
+					if err != nil {
+						t.Fatalf("poll %d look: %v", poll, err)
+					}
+					if math.Abs(v.Today-2.05) > 1e-4 {
+						t.Fatalf("poll %d Today want $2.05, got $%.4f", poll, v.Today)
+					}
+					rec := v.Ledger.Pods["vast:993800"]
+					if gotLife := rec.dollarsBetween(startOfDay(day1), day2); math.Abs(gotLife-4.10) > 1e-4 {
+						t.Fatalf("poll %d lifetime want $4.10, got $%.4f", poll, gotLife)
+					}
+					if len(rec.TransferCharges) != 2 {
+						t.Fatalf("poll %d expected 2 repaired dated transfer_charges entries (Day1+Day2), got %+v", poll, rec.TransferCharges)
+					}
+				}
+				rented, err := cmdUpRentals(context.Background(), f, 1)
+				if err == nil || !strings.Contains(err.Error(), "daily budget") || len(rented) != 0 || rentCalls.Load() != 0 {
+					t.Fatalf("%s must block create under $1 cap: rented=%d calls=%d err=%v", tc.name, len(rented), rentCalls.Load(), err)
+				}
+			})
+		}
+	})
+
+	t.Run("p1_2_materialized_pending_rent_examiner_reconciles_invoice_at_worker_admission", func(t *testing.T) {
+		t0 := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+		created := t0.Add(-30 * time.Minute)
+		var rentCalls atomic.Int32
+		var listFail atomic.Bool
+
+		rp, st := newFakeRunPod(t), newFakeStet(t)
+		f, _ := testFleet(t, rp, st, 2)
+		owner := loadOrCreateExaminerOwner(f.o.Home)
+		resLabel := examinerLabelPrefix + "-" + owner + "-s3-o00038-mat0001"
+		// Pre-create state written before RentExaminer: PendingRent=true, ReservedLabel set, NO InstanceID!
+		if err := writeExaminerState(f.o.Home, &examinerState{
+			PendingRent:       true,
+			ReservedLabel:     resLabel,
+			RoundID:           "s3-o00038",
+			APIKey:            "k-mat",
+			CertPEM:           "cert",
+			Price:             0.60,
+			TransferDollars:   0.30,
+			TransferEstimated: true,
+			Created:           created,
+			ObservedLiveAt:    created,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		vastSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == "GET" && r.URL.Path == "/api/v1/instances/":
+				if listFail.Load() {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				_, _ = w.Write([]byte(fmt.Sprintf(
+					`{"instances":[{"id":772,"label":%q,"actual_status":"running","intended_status":"running","cur_state":"running","gpu_name":"RTX 5090","dph_base":0.60,"dph_total":0.60,"disk_space":80,"inet_down_cost":0.01,"start_date":%d}],"next_token":null}`,
+					resLabel, created.Unix(),
+				)))
+			case r.Method == "GET" && r.URL.Path == "/api/v0/charges":
+				_, _ = w.Write([]byte(fmt.Sprintf(
+					`{"success":true,"results":[{"day":%d,"type":"instance","source":"instance-772","items":[{"type":"bwd","amount":2.00}]}]}`,
+					t0.Unix(),
+				)))
+			case r.Method == "POST" && r.URL.Path == "/api/v0/bundles/":
+				_, _ = w.Write([]byte(`{"offers":[{"id":773802,"gpu_name":"RTX 4090","num_gpus":1,"gpu_ram":24576,"cpu_cores_effective":8,"cpu_ram":32768,"disk_space":200,"inet_down":1000,"inet_up":1000,"inet_down_cost":0,"inet_up_cost":0,"dph_total":0.20,"dph_base":0.20,"storage_cost":0,"verified":true,"rentable":true,"rented":false,"reliability2":0.99,"cuda_max_good":12.6}]}`))
+			case r.Method == "PUT" && strings.HasPrefix(r.URL.Path, "/api/v0/asks/"):
+				rentCalls.Add(1)
+				_, _ = w.Write([]byte(`{"success":true,"new_contract":883802}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer vastSrv.Close()
+
+		vm := newVast(vastSrv.URL, "vast-key")
+		vm.a.sleep = func(context.Context, time.Duration) error { return nil }
+		f.now = func() time.Time { return t0 }
+		f.o.MaxWorkers = 4
+		f.o.MaxHourly = 5.0
+		f.o.DailyBudget = 1.00
+		f.markets = []Market{vm}
+		f.examiner = nil // Separate CLI process!
+		if err := (&Arming{Armed: map[string]Armed{"vast": {At: 1}}}).save(f.o.Home); err != nil {
+			t.Fatal(err)
+		}
+
+		v, err := f.look(context.Background())
+		if err != nil {
+			t.Fatalf("separate-CLI look with materialized PendingRent: %v", err)
+		}
+		if math.Abs(v.Today-2.30) > 1e-4 {
+			t.Fatalf("materialized PendingRent (instance 772) MUST report $2.30, got $%.4f", v.Today)
+		}
+		rented, err := cmdUpRentals(context.Background(), f, 1)
+		if err == nil || !strings.Contains(err.Error(), "daily budget") || len(rented) != 0 || rentCalls.Load() != 0 {
+			t.Fatalf("materialized PendingRent $2.00 invoice must block worker create under $1 cap: rented=%d calls=%d err=%v", len(rented), rentCalls.Load(), err)
+		}
+
+		// If Vast listing fails while PendingRent is unresolved, refreshStaleDatedCharges MUST defer RunPod create!
+		listFail.Store(true)
+		rp2, st2 := newFakeRunPod(t), newFakeStet(t)
+		f2, _ := testFleet(t, rp2, st2, 2)
+		f2.o.Home = f.o.Home
+		f2.o.Cloud = "COMMUNITY"
+		f2.o.MaxWorkers = 4
+		f2.o.MaxHourly = 5.0
+		f2.o.DailyBudget = 1.00
+		f2.now = func() time.Time { return t0 }
+		f2.markets = []Market{f2.markets[0], vm} // RunPod + Vast (Vast listing 503!)
+		if err := (&Arming{Armed: map[string]Armed{"runpod": {At: 1}, "vast": {At: 1}}}).save(f2.o.Home); err != nil {
+			t.Fatal(err)
+		}
+		rentedUnk, err := cmdUpRentals(context.Background(), f2, 1)
+		if err != nil {
+			t.Fatalf("unreconcilable PendingRent cmdUpRentals unexpected err: %v", err)
+		}
+		if len(rentedUnk) != 0 || len(rp2.created) != 0 {
+			t.Fatalf("unreconcilable PendingRent with failing Vast listing must defer RunPod create: rented=%d rp=%d", len(rentedUnk), len(rp2.created))
+		}
+	})
+
+	t.Run("p1_3_missing_vast_credential_defers_runpod_create_under_daily_budget", func(t *testing.T) {
+		t0 := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+		created := t0.Add(-30 * time.Minute)
+
+		rp, st := newFakeRunPod(t), newFakeStet(t)
+		f, _ := testFleet(t, rp, st, 2) // RunPod-only CLI: NO Vast client!
+		f.o.Cloud = "COMMUNITY"
+		f.o.MaxWorkers = 4
+		f.o.MaxHourly = 5.0
+		f.o.DailyBudget = 1.00
+		f.now = func() time.Time { return t0 }
+		owner := loadOrCreateExaminerOwner(f.o.Home)
+		exLbl := examinerLabelPrefix + "-" + owner + "-s3-o00038-nocred"
+		if err := writeExaminerState(f.o.Home, &examinerState{
+			InstanceID:        "993801",
+			ReservedLabel:     exLbl,
+			RoundID:           "s3-o00038",
+			APIKey:            "k-nc",
+			CertPEM:           "cert",
+			Price:             0.60,
+			TransferDollars:   0.30,
+			TransferEstimated: true,
+			Created:           created,
+			ObservedLiveAt:    t0,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := (&Arming{Armed: map[string]Armed{"runpod": {At: 1}}}).save(f.o.Home); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. RunPod-only CLI with active Vast examiner in examiner.json MUST defer RunPod RTX 3080 Ti create!
+		rented, err := cmdUpRentals(context.Background(), f, 1)
+		if err != nil {
+			t.Fatalf("RunPod-only cmdUpRentals with active Vast examiner: %v", err)
+		}
+		if len(rented) != 0 || len(rp.created) != 0 {
+			t.Fatalf("removing Vast credential must NOT bypass --daily-budget on RunPod! rented=%d rp.created=%d", len(rented), len(rp.created))
+		}
+
+		// 2. Also verify owned retired Vast contract in spent.jsonl (no examiner.json) defers RunPod-only CLI!
+		rp2, st2 := newFakeRunPod(t), newFakeStet(t)
+		f2, _ := testFleet(t, rp2, st2, 2)
+		f2.o.Cloud = "COMMUNITY"
+		f2.o.MaxWorkers = 4
+		f2.o.MaxHourly = 5.0
+		f2.o.DailyBudget = 1.00
+		f2.now = func() time.Time { return t0 }
+		if _, err := appendSpendRecord(f2.spentLog(), podRecord{
+			ID: "993809", Market: "vast", Handle: f2.keys[0].Handle, GPU: "RTX 4090",
+			Cost: 0.20, Start: created, Alive: t0, End: t0,
+		}, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := (&Arming{Armed: map[string]Armed{"runpod": {At: 1}}}).save(f2.o.Home); err != nil {
+			t.Fatal(err)
+		}
+		rented2, err := cmdUpRentals(context.Background(), f2, 1)
+		if err != nil || len(rented2) != 0 || len(rp2.created) != 0 {
+			t.Fatalf("recent retired Vast contract without Vast client must defer RunPod create: rented=%d rp=%d err=%v", len(rented2), len(rp2.created), err)
+		}
+
+		// 3. Restoring Vast client with $0.00 invoice ($0.60 < $1.00) allows RunPod create; $2.00 blocks it!
+		var vastCharge atomic.Int64 // cents
+		vastCharge.Store(200)
+		vastSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == "GET" && r.URL.Path == "/api/v1/instances/":
+				_, _ = w.Write([]byte(fmt.Sprintf(
+					`{"instances":[{"id":993801,"label":%q,"actual_status":"running","intended_status":"running","cur_state":"running","gpu_name":"RTX 5090","dph_base":0.60,"dph_total":0.60,"disk_space":80,"inet_down_cost":0.01,"start_date":%d}],"next_token":null}`,
+					exLbl, created.Unix(),
+				)))
+			case r.Method == "GET" && r.URL.Path == "/api/v0/charges":
+				if c := vastCharge.Load(); c > 0 {
+					_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"results":[{"day":%d,"type":"instance","source":"instance-993801","items":[{"type":"bwd","amount":%.2f}]}]}`, t0.Unix(), float64(c)/100.0)))
+					return
+				}
+				_, _ = w.Write([]byte(`{"success":true,"results":[]}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer vastSrv.Close()
+		vm := newVast(vastSrv.URL, "vast-key")
+		vm.a.sleep = func(context.Context, time.Duration) error { return nil }
+		f.markets = append(f.markets, vm)
+		rentedBlocked, err := cmdUpRentals(context.Background(), f, 1)
+		if err == nil || !strings.Contains(err.Error(), "daily budget") || len(rentedBlocked) != 0 || len(rp.created) != 0 {
+			t.Fatalf("restored Vast client with $2.00 invoice must report $2.30 and block RunPod create: rented=%d rp=%d err=%v", len(rentedBlocked), len(rp.created), err)
+		}
+		// Reset cache with $0.00 invoice -> $0.60 < $1.00 allows RunPod create!
+		f3, _ := testFleet(t, rp, st, 2)
+		f3.o.Home = f.o.Home
+		f3.o.Cloud = "COMMUNITY"
+		f3.o.MaxWorkers = 4
+		f3.o.MaxHourly = 5.0
+		f3.o.DailyBudget = 1.00
+		f3.now = func() time.Time { return t0 }
+		f3.markets = append(f3.markets, vm)
+		_ = os.Remove(filepath.Join(f3.o.Home, "fleet.json"))
+		vastCharge.Store(0)
+		rentedOK, err := cmdUpRentals(context.Background(), f3, 1)
+		if err != nil || len(rentedOK) != 1 || len(rp.created) != 1 {
+			t.Fatalf("restored Vast client with verified $0 invoice ($0.60 < $1.00) should allow RunPod create: rented=%d rp=%d err=%v", len(rentedOK), len(rp.created), err)
+		}
+	})
+
+	t.Run("p1_4_crash_during_post_delete_billing_and_midnight_delete_timestamp", func(t *testing.T) {
+		// Part A: Owner-label-only examiner (NO prior examiner.json!) deleted, then controller
+		// interrupted during post-delete billing wait, then restarted against same home & provider.
+		t0 := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+		created := t0.Add(-30 * time.Minute)
+		home := t.TempDir()
+		owner := loadOrCreateExaminerOwner(home)
+		exLbl := examinerLabelPrefix + "-" + owner + "-s3-o00038-crash01"
+
+		var deleted atomic.Bool
+		var stallFirstCharges atomic.Bool
+		stallFirstCharges.Store(true)
+		inBilling := make(chan struct{}, 1)
+		var rentCalls atomic.Int32
+
+		vastSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == "GET" && r.URL.Path == "/api/v1/instances/":
+				if deleted.Load() {
+					_, _ = w.Write([]byte(`{"instances":[],"next_token":null}`))
+					return
+				}
+				_, _ = w.Write([]byte(fmt.Sprintf(
+					`{"instances":[{"id":993802,"label":%q,"actual_status":"running","intended_status":"running","cur_state":"running","gpu_name":"RTX 5090","dph_base":0.60,"dph_total":0.60,"disk_space":80,"inet_down_cost":0.01,"start_date":%d}],"next_token":null}`,
+					exLbl, created.Unix(),
+				)))
+			case r.Method == "DELETE" && r.URL.Path == "/api/v0/instances/993802/":
+				deleted.Store(true)
+				_, _ = w.Write([]byte(`{"success":true}`))
+			case r.Method == "GET" && r.URL.Path == "/api/v0/charges":
+				if stallFirstCharges.CompareAndSwap(true, false) {
+					select {
+					case inBilling <- struct{}{}:
+					default:
+					}
+					<-r.Context().Done()
+					return
+				}
+				_, _ = w.Write([]byte(fmt.Sprintf(
+					`{"success":true,"results":[{"day":%d,"type":"instance","source":"instance-993802","items":[{"type":"bwd","amount":2.00}]}]}`,
+					t0.Unix(),
+				)))
+			case r.Method == "POST" && r.URL.Path == "/api/v0/bundles/":
+				_, _ = w.Write([]byte(`{"offers":[{"id":773802,"gpu_name":"RTX 4090","num_gpus":1,"gpu_ram":24576,"cpu_cores_effective":8,"cpu_ram":32768,"disk_space":200,"inet_down":1000,"inet_up":1000,"inet_down_cost":0,"inet_up_cost":0,"dph_total":0.20,"dph_base":0.20,"storage_cost":0,"verified":true,"rentable":true,"rented":false,"reliability2":0.99,"cuda_max_good":12.6}]}`))
+			case r.Method == "PUT" && strings.HasPrefix(r.URL.Path, "/api/v0/asks/"):
+				rentCalls.Add(1)
+				_, _ = w.Write([]byte(`{"success":true,"new_contract":883802}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer vastSrv.Close()
+
+		vm := newVast(vastSrv.URL, "vast-key")
+		vm.a.sleep = func(context.Context, time.Duration) error { return nil }
+		ex1 := newExaminer(ExaminerConfig{Addr: "127.0.0.1:0", Timeout: 45 * time.Minute, MaxPrice: 1.50}, home, vm, func() time.Time { return t0 }, nil, false)
+		ex1.onSpent = func(rec podRecord) error { return appendExaminerSpend(filepath.Join(home, "spent.jsonl"), rec) }
+
+		// Simulate abrupt interruption (context cancelled) while waiting inside post-delete billing!
+		// Note: we simulate hard process death by snapshotting examiner.json RIGHT when billing starts
+		// and restoring it into a fresh crashHome so post-cancel cleanup doesn't even run!
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		done1 := make(chan error, 1)
+		go func() {
+			done1 <- ex1.Reconcile(ctx1, &Work{}, ExaminerBudget{MaxWorkers: 2, MaxHourly: 2.0, DailyBudget: 1.00})
+		}()
+		<-inBilling
+		// Snapshot disk state AT THE EXACT MOMENT the process is stuck in post-delete billing (SIGKILL simulation!).
+		crashHome := t.TempDir()
+		ownerBytes, err := os.ReadFile(filepath.Join(home, "examiner-owner"))
+		if err != nil {
+			t.Fatalf("read examiner-owner: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(crashHome, "examiner-owner"), ownerBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		exJSON, err := os.ReadFile(filepath.Join(home, "examiner.json"))
+		if err != nil {
+			t.Fatalf("examiner.json MUST already be durably persisted with PendingSpends before post-delete billing! err=%v", err)
+		}
+		if err := os.WriteFile(filepath.Join(crashHome, "examiner.json"), exJSON, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cancel1()
+		<-done1
+
+		// Verify recovered fleet against crashHome (exact SIGKILL snapshot, 0 spent.jsonl rows yet,
+		// Vast no longer lists 993802, Vast still returns $2.00 invoice for 993802):
+		// 1) Separate CLI `up 1` BEFORE controller restart already sees $2.30 and blocks!
+		rpRec, stRec := newFakeRunPod(t), newFakeStet(t)
+		fRec, _ := testFleet(t, rpRec, stRec, 2)
+		fRec.o.Home = crashHome
+		fRec.now = func() time.Time { return t0 }
+		fRec.o.MaxWorkers = 4
+		fRec.o.MaxHourly = 5.0
+		fRec.o.DailyBudget = 1.00
+		fRec.markets = []Market{vm}
+		if err := (&Arming{Armed: map[string]Armed{"vast": {At: 1}}}).save(crashHome); err != nil {
+			t.Fatal(err)
+		}
+		vPre, err := fRec.look(context.Background())
+		if err != nil {
+			t.Fatalf("recovered CLI look before examiner restart: %v", err)
+		}
+		if math.Abs(vPre.Today-2.30) > 1e-4 {
+			t.Fatalf("recovered fleet before controller restart want $2.30, got $%.4f", vPre.Today)
+		}
+		// 2) Restarted examiner controller reconciles $2.00 invoice and archives EXACTLY ONE terminal row!
+		ex2 := newExaminer(ExaminerConfig{Addr: "127.0.0.1:0", Timeout: 45 * time.Minute, MaxPrice: 1.50}, crashHome, vm, func() time.Time { return t0 }, nil, false)
+		ex2.onSpent = func(rec podRecord) error { return appendExaminerSpend(filepath.Join(crashHome, "spent.jsonl"), rec) }
+		if err := ex2.Reconcile(context.Background(), &Work{}, ExaminerBudget{MaxWorkers: 2, MaxHourly: 2.0, DailyBudget: 1.00}); err != nil {
+			t.Fatalf("restarted ex2.Reconcile: %v", err)
+		}
+		sumCrash, err := readSpentFile(filepath.Join(crashHome, "spent.jsonl"))
+		if err != nil || len(sumCrash.records) != 1 {
+			t.Fatalf("restarted controller MUST archive 1 terminal row into spent.jsonl: len=%d err=%v", len(sumCrash.records), err)
+		}
+		if gotRow := sumCrash.records[0].dollarsBetween(startOfDay(t0), t0); math.Abs(gotRow-2.30) > 1e-4 {
+			t.Fatalf("archived recovered row want $2.30, got $%.4f", gotRow)
+		}
+		vPost, err := fRec.look(context.Background())
+		if err != nil || math.Abs(vPost.Today-2.30) > 1e-4 {
+			t.Fatalf("post-recovery fleet look want $2.30, got $%.4f err=%v", vPost.Today, err)
+		}
+		rentedRec, err := cmdUpRentals(context.Background(), fRec, 1)
+		if err == nil || !strings.Contains(err.Error(), "daily budget") || len(rentedRec) != 0 || rentCalls.Load() != 0 {
+			t.Fatalf("recovered fleet MUST block create under $1 cap: rented=%d calls=%d err=%v", len(rentedRec), rentCalls.Load(), err)
+		}
+
+		// Part B: DELETE acknowledged at 23:59:50 UTC followed by 45s billing read (finishing 00:00:35 UTC)
+		// MUST archive End=23:59:50 UTC with $0.00 next-day compute!
+		day1End := time.Date(2026, 11, 27, 23, 59, 50, 0, time.UTC)
+		day1Start := time.Date(2026, 11, 27, 23, 30, 0, 0, time.UTC)
+		day2After := time.Date(2026, 11, 28, 0, 0, 35, 0, time.UTC)
+		clkMid := newTestClock(day1End)
+		midHome := t.TempDir()
+		midOwner := loadOrCreateExaminerOwner(midHome)
+		midLbl := examinerLabelPrefix + "-" + midOwner + "-s3-o00038-mid0001"
+		var midDeleted atomic.Bool
+		midSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == "GET" && r.URL.Path == "/api/v1/instances/":
+				if midDeleted.Load() {
+					_, _ = w.Write([]byte(`{"instances":[],"next_token":null}`))
+					return
+				}
+				_, _ = w.Write([]byte(fmt.Sprintf(
+					`{"instances":[{"id":993803,"label":%q,"actual_status":"running","intended_status":"running","cur_state":"running","gpu_name":"RTX 5090","dph_base":0.60,"dph_total":0.60,"disk_space":80,"inet_down_cost":0,"start_date":%d}],"next_token":null}`,
+					midLbl, day1Start.Unix(),
+				)))
+			case r.Method == "DELETE" && r.URL.Path == "/api/v0/instances/993803/":
+				midDeleted.Store(true)
+				_, _ = w.Write([]byte(`{"success":true}`))
+			case r.Method == "GET" && r.URL.Path == "/api/v0/charges":
+				// Simulate 45-second billing read crossing UTC midnight!
+				if clkMid.Now().Before(day2After) {
+					clkMid.Advance(45 * time.Second)
+				}
+				sf := r.URL.Query().Get("select_filters")
+				if strings.Contains(sf, strconv.FormatInt(startOfDay(day1End).Unix(), 10)) {
+					_, _ = w.Write([]byte(fmt.Sprintf(
+						`{"success":true,"results":[{"day":%d,"type":"instance","source":"instance-993803","items":[{"type":"bwd","amount":2.00}]}]}`,
+						startOfDay(day1End).Unix(),
+					)))
+					return
+				}
+				_, _ = w.Write([]byte(`{"success":true,"results":[]}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer midSrv.Close()
+		vmMid := newVast(midSrv.URL, "vast-key")
+		vmMid.a.sleep = func(context.Context, time.Duration) error { return nil }
+		exMid := newExaminer(ExaminerConfig{Addr: "127.0.0.1:0", Timeout: 45 * time.Minute, MaxPrice: 1.50}, midHome, vmMid, clkMid.Now, nil, false)
+		exMid.onSpent = func(rec podRecord) error { return appendExaminerSpend(filepath.Join(midHome, "spent.jsonl"), rec) }
+		if err := exMid.Reconcile(context.Background(), &Work{}, ExaminerBudget{MaxWorkers: 2, MaxHourly: 2.0, DailyBudget: 50.0}); err != nil {
+			t.Fatalf("midnight teardown reconcile: %v", err)
+		}
+		sumMid, err := readSpentFile(filepath.Join(midHome, "spent.jsonl"))
+		if err != nil || len(sumMid.records) != 1 {
+			t.Fatalf("midnight spent.jsonl: len=%d err=%v", len(sumMid.records), err)
+		}
+		recMid := sumMid.records[0]
+		if !recMid.End.Equal(day1End) {
+			t.Fatalf("terminal End timestamp drifted across midnight billing wait: want %s, got %s", day1End.Format(time.RFC3339), recMid.End.Format(time.RFC3339))
+		}
+		if gotDay2 := recMid.dollarsBetween(startOfDay(day2After), day2After); gotDay2 > 1e-6 {
+			t.Fatalf("next-day compute leaked from slow billing wait: want $0.00, got $%.6f", gotDay2)
+		}
+		wantDay1 := (day1End.Sub(day1Start).Hours() * 0.60) + 2.00
+		if gotDay1 := recMid.dollarsBetween(startOfDay(day1End), startOfDay(day2After).Add(-time.Nanosecond)); math.Abs(gotDay1-wantDay1) > 1e-4 {
+			t.Fatalf("Day 1 compute+bandwidth want $%.4f, got $%.4f", wantDay1, gotDay1)
+		}
+	})
+
+	t.Run("p1_5_per_day_billing_completeness_404_retains_today_and_429_yesterday_allows_today", func(t *testing.T) {
+		day1 := time.Date(2026, 11, 27, 23, 0, 0, 0, time.UTC)
+		day2 := time.Date(2026, 11, 28, 5, 0, 0, 0, time.UTC) // 5h @ $0.05/h = $0.25 compute today!
+		d1s, d2s := startOfDay(day1).Unix(), startOfDay(day2).Unix()
+
+		// Part A: Today returns $2.00, yesterday returns 404 -> MUST keep today's $2.00 ($2.25) and block!
+		var rentCallsA atomic.Int32
+		rpA, stA := newFakeRunPod(t), newFakeStet(t)
+		fA, _ := testFleet(t, rpA, stA, 2)
+		handleA := fA.keys[0].Handle
+		srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == "GET" && r.URL.Path == "/api/v1/instances/":
+				_, _ = w.Write([]byte(fmt.Sprintf(
+					`{"instances":[{"id":993804,"label":%q,"actual_status":"running","intended_status":"running","cur_state":"running","gpu_name":"RTX 4090","dph_base":0.05,"dph_total":0.05,"disk_space":80,"inet_down_cost":0,"start_date":%d}],"next_token":null}`,
+					handleA, day1.Unix(),
+				)))
+			case r.Method == "GET" && r.URL.Path == "/api/v0/charges":
+				sf := r.URL.Query().Get("select_filters")
+				if strings.Contains(sf, strconv.FormatInt(d2s, 10)) {
+					_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"results":[{"day":%d,"type":"instance","source":"instance-993804","items":[{"type":"bwd","amount":2.00}]}]}`, d2s)))
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+			case r.Method == "POST" && r.URL.Path == "/api/v0/bundles/":
+				_, _ = w.Write([]byte(`{"offers":[{"id":773804,"gpu_name":"RTX 4090","num_gpus":1,"gpu_ram":24576,"cpu_cores_effective":8,"cpu_ram":32768,"disk_space":200,"inet_down":1000,"inet_up":1000,"inet_down_cost":0,"inet_up_cost":0,"dph_total":0.20,"dph_base":0.20,"storage_cost":0,"verified":true,"rentable":true,"rented":false,"reliability2":0.99,"cuda_max_good":12.6}]}`))
+			case r.Method == "PUT" && strings.HasPrefix(r.URL.Path, "/api/v0/asks/"):
+				rentCallsA.Add(1)
+				_, _ = w.Write([]byte(`{"success":true,"new_contract":883804}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srvA.Close()
+		vmA := newVast(srvA.URL, "vast-key")
+		vmA.a.sleep = func(context.Context, time.Duration) error { return nil }
+		fA.now = func() time.Time { return day2 }
+		fA.o.MaxWorkers = 4
+		fA.o.MaxHourly = 5.0
+		fA.o.DailyBudget = 1.00
+		fA.markets = []Market{vmA}
+		if err := (&Arming{Armed: map[string]Armed{"vast": {At: 1}}}).save(fA.o.Home); err != nil {
+			t.Fatal(err)
+		}
+		vA, err := fA.look(context.Background())
+		if err != nil {
+			t.Fatalf("Part A look: %v", err)
+		}
+		if math.Abs(vA.Today-2.25) > 1e-4 {
+			t.Fatalf("yesterday 404 erased today's $2.00! want $2.25, got $%.4f", vA.Today)
+		}
+		rentedA, err := cmdUpRentals(context.Background(), fA, 1)
+		if err == nil || !strings.Contains(err.Error(), "daily budget") || len(rentedA) != 0 || rentCallsA.Load() != 0 {
+			t.Fatalf("Part A today $2.00 + yesterday 404 must block create: rented=%d calls=%d err=%v", len(rentedA), rentCallsA.Load(), err)
+		}
+
+		// Part B: Today succeeds ($0 bwd -> $0.25 compute), yesterday returns 429 -> MUST allow create!
+		// And when yesterday recovers on the next poll ($1.50), yesterday's charge is picked up cleanly!
+		var yest429 atomic.Bool
+		yest429.Store(true)
+		var rentCallsB atomic.Int32
+		rpB, stB := newFakeRunPod(t), newFakeStet(t)
+		fB, _ := testFleet(t, rpB, stB, 2)
+		handleB := fB.keys[0].Handle
+		srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == "GET" && r.URL.Path == "/api/v1/instances/":
+				_, _ = w.Write([]byte(fmt.Sprintf(
+					`{"instances":[{"id":993805,"label":%q,"actual_status":"running","intended_status":"running","cur_state":"running","gpu_name":"RTX 4090","dph_base":0.05,"dph_total":0.05,"disk_space":80,"inet_down_cost":0,"start_date":%d}],"next_token":null}`,
+					handleB, day1.Unix(),
+				)))
+			case r.Method == "GET" && r.URL.Path == "/api/v0/charges":
+				sf := r.URL.Query().Get("select_filters")
+				if strings.Contains(sf, strconv.FormatInt(d2s, 10)) {
+					_, _ = w.Write([]byte(`{"success":true,"results":[]}`))
+					return
+				}
+				if strings.Contains(sf, strconv.FormatInt(d1s, 10)) {
+					if yest429.Load() {
+						w.Header().Set("Retry-After", "60")
+						w.WriteHeader(http.StatusTooManyRequests)
+						return
+					}
+					_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"results":[{"day":%d,"type":"instance","source":"instance-993805","items":[{"type":"bwd","amount":1.50}]}]}`, d1s)))
+					return
+				}
+				_, _ = w.Write([]byte(`{"success":true,"results":[]}`))
+			case r.Method == "POST" && r.URL.Path == "/api/v0/bundles/":
+				_, _ = w.Write([]byte(`{"offers":[{"id":773805,"gpu_name":"RTX 4090","num_gpus":1,"gpu_ram":24576,"cpu_cores_effective":8,"cpu_ram":32768,"disk_space":200,"inet_down":1000,"inet_up":1000,"inet_down_cost":0,"inet_up_cost":0,"dph_total":0.20,"dph_base":0.20,"storage_cost":0,"verified":true,"rentable":true,"rented":false,"reliability2":0.99,"cuda_max_good":12.6}]}`))
+			case r.Method == "PUT" && strings.HasPrefix(r.URL.Path, "/api/v0/asks/"):
+				rentCallsB.Add(1)
+				_, _ = w.Write([]byte(`{"success":true,"new_contract":883805}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srvB.Close()
+		vmB := newVast(srvB.URL, "vast-key")
+		vmB.a.sleep = func(context.Context, time.Duration) error { return nil }
+		fB.now = func() time.Time { return day2 }
+		fB.o.MaxWorkers = 4
+		fB.o.MaxHourly = 5.0
+		fB.o.DailyBudget = 1.00
+		fB.markets = []Market{vmB}
+		if err := (&Arming{Armed: map[string]Armed{"vast": {At: 1}}}).save(fB.o.Home); err != nil {
+			t.Fatal(err)
+		}
+		rentedB, err := cmdUpRentals(context.Background(), fB, 1)
+		if err != nil {
+			t.Fatalf("Part B cmdUpRentals: %v", err)
+		}
+		if len(rentedB) != 1 || rentCallsB.Load() != 1 {
+			t.Fatalf("yesterday 429 MUST NOT block admission when today succeeded ($0.25 < $1.00): rented=%d calls=%d", len(rentedB), rentCallsB.Load())
+		}
+		// Historical recovery: next poll reconciles yesterday's $1.50 onto Day 1 without inflating Day 2!
+		yest429.Store(false)
+		vRec, err := fB.look(context.Background())
+		if err != nil {
+			t.Fatalf("Part B historical recovery look: %v", err)
+		}
+		recB := vRec.Ledger.Pods["vast:993805"]
+		if recB == nil {
+			t.Fatalf("expected pod vast:993805 in ledger")
+		}
+		if gotD1 := recB.dollarsBetween(startOfDay(day1), startOfDay(day2).Add(-time.Nanosecond)); math.Abs(gotD1-1.55) > 1e-4 {
+			t.Fatalf("historical recovery Day 1 want $1.55 ($0.05 compute + $1.50 bwd), got $%.4f", gotD1)
+		}
+		if gotD2 := recB.dollarsBetween(startOfDay(day2), day2); math.Abs(gotD2-0.25) > 1e-4 {
+			t.Fatalf("historical recovery Day 2 want $0.25, got $%.4f", gotD2)
+		}
+	})
+
+	t.Run("gate4_r38_pendingrent_crash_new_contract_freshness_midnight_and_pagination", func(t *testing.T) {
+		t.Run("p1_1_pendingrent_crash_teardown_no_double_count_and_no_deadlock", func(t *testing.T) {
+			base := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+			home := t.TempDir()
+			owner := loadOrCreateExaminerOwner(home)
+			resLabel := examinerLabelPrefix + "-" + owner + "-r1-aaaa1111"
+			initSt := examinerState{
+				PendingRent:   true,
+				ReservedLabel: resLabel,
+				RoundID:       "r1",
+				Created:       base.Add(-10 * time.Minute),
+				Price:         0.40,
+				APIKey:        "secret-key",
+				CertPEM:       "dummy-cert",
+			}
+			if err := writeExaminerState(home, &initSt); err != nil {
+				t.Fatal(err)
+			}
+			prov := &fakeExaminerProv{}
+			ex := newExaminer(ExaminerConfig{
+				Addr:     "127.0.0.1:0",
+				Model:    "test-model",
+				MaxPrice: 1.50,
+				Timeout:  time.Hour,
+			}, home, prov, func() time.Time { return base }, nil, false)
+			ex.onSpent = func(r podRecord) error { return appendExaminerSpend(filepath.Join(home, "spent.jsonl"), r) }
+			if err := ex.reloadState(true); err != nil {
+				t.Fatal(err)
+			}
+			saved := initSt
+			inst := ExaminerInstance{
+				ID:      "772",
+				Label:   resLabel,
+				State:   "running",
+				Price:   0.40,
+				Created: base.Add(-10 * time.Minute),
+			}
+			// Simulate crash immediately after ensureClosingTracked + EndExaminer("772") succeeded,
+			// before recordClosingPending runs: PendingRent MUST be promoted to InstanceID="772".
+			ex.ensureClosingTracked(inst, &saved, true, false, base, nil)
+			onDisk, err := readExaminerStateErr(home)
+			if err != nil {
+				t.Fatalf("readExaminerStateErr: %v", err)
+			}
+			if onDisk.InstanceID != "772" || onDisk.PendingRent || onDisk.ReservedLabel != "" {
+				t.Fatalf("expected atomic PendingRent promotion in ensureClosingTracked, got %+v", *onDisk)
+			}
+			if len(onDisk.Unresolved) != 1 || onDisk.Unresolved[0].ID != "772" {
+				t.Fatalf("expected Unresolved=[772], got %+v", onDisk.Unresolved)
+			}
+			live, hourly, _ := snapshotFromState(*onDisk, home, base, time.Hour, 1.50)
+			if live != 1 || math.Abs(hourly-0.40) > 1e-6 {
+				t.Fatalf("crash after ensureClosingTracked must count 1x (not 2x): live=%d hourly=%.4f", live, hourly)
+			}
+			// Restart in Case 2 with instance 772 gone from Vast listing: MUST confirm ended, archive 1 row, and clear state!
+			ex2 := newExaminer(ExaminerConfig{
+				Addr:     "127.0.0.1:0",
+				Model:    "test-model",
+				MaxPrice: 1.50,
+				Timeout:  time.Hour,
+			}, home, prov, func() time.Time { return base.Add(time.Minute) }, nil, false)
+			ex2.onSpent = func(r podRecord) error { return appendExaminerSpend(filepath.Join(home, "spent.jsonl"), r) }
+			work := &Work{Rounds: []WorkRound{{ID: "r2", ExamAt: 0}}}
+			if err := ex2.Reconcile(context.Background(), work, ExaminerBudget{MaxWorkers: 2, MaxHourly: 5.0}); err != nil {
+				t.Fatalf("restart Reconcile: %v", err)
+			}
+			afterSt, err := readExaminerStateErr(home)
+			if err != nil {
+				t.Fatalf("post-restart readExaminerStateErr: %v", err)
+			}
+			if afterSt != nil && (afterSt.InstanceID != "" || afterSt.PendingRent || len(afterSt.Unresolved) != 0 || len(afterSt.PendingSpends) != 0) {
+				t.Fatalf("expected clean examiner.json after restart recovery, got %+v", *afterSt)
+			}
+			if !spentHasExaminer(home, "772") {
+				t.Fatalf("expected contract 772 archived in spent.jsonl after restart recovery")
+			}
+
+			// Defense-in-depth: pre-fix crash state on disk (BOTH PendingRent AND Unresolved=[772])
+			// MUST ALSO recover cleanly without deadlocking!
+			home2 := t.TempDir()
+			owner2 := loadOrCreateExaminerOwner(home2)
+			resLabel2 := examinerLabelPrefix + "-" + owner2 + "-r1-aaaa1111"
+			inst2 := inst
+			inst2.Label = resLabel2
+			legacyCrash := examinerState{
+				PendingRent:   true,
+				ReservedLabel: resLabel2,
+				RoundID:       "r1",
+				Created:       base.Add(-10 * time.Minute),
+				Price:         0.40,
+				Unresolved:    []ExaminerInstance{inst2},
+			}
+			if err := writeExaminerState(home2, &legacyCrash); err != nil {
+				t.Fatal(err)
+			}
+			ex3 := newExaminer(ExaminerConfig{
+				Addr:     "127.0.0.1:0",
+				Model:    "test-model",
+				MaxPrice: 1.50,
+				Timeout:  time.Hour,
+			}, home2, prov, func() time.Time { return base.Add(2 * time.Minute) }, nil, false)
+			ex3.onSpent = func(r podRecord) error { return appendExaminerSpend(filepath.Join(home2, "spent.jsonl"), r) }
+			if err := ex3.Reconcile(context.Background(), &Work{Rounds: []WorkRound{{ID: "r2", ExamAt: 0}}}, ExaminerBudget{MaxWorkers: 2, MaxHourly: 5.0}); err != nil {
+				t.Fatalf("legacy crash Reconcile: %v", err)
+			}
+			afterLegacy, err := readExaminerStateErr(home2)
+			if err != nil {
+				t.Fatalf("post-legacy readExaminerStateErr: %v", err)
+			}
+			if afterLegacy != nil && (afterLegacy.PendingRent || afterLegacy.ReservedLabel != "" || len(afterLegacy.Unresolved) != 0) {
+				t.Fatalf("defense-in-depth failed to clear PendingRent on legacy crash state: %+v", *afterLegacy)
+			}
+			if !spentHasExaminer(home2, "772") {
+				t.Fatalf("expected legacy crash contract 772 archived in spent.jsonl")
+			}
+		})
+
+		t.Run("p1_2_materialized_pendingrent_within_30s_ttl_invalidates_billing_cache", func(t *testing.T) {
+			t0 := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+			dayTS := startOfDay(t0).Unix()
+			resLabel := examinerLabelPrefix + "-owner38g4p2-r2-bbbb2222"
+
+			var materialized atomic.Bool
+			var charges503 atomic.Bool
+			var chargesCalls atomic.Int32
+			var rentCalls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == "GET" && r.URL.Path == "/api/v1/instances/":
+					if !materialized.Load() {
+						_, _ = w.Write([]byte(`{"instances":[],"next_token":null}`))
+						return
+					}
+					_, _ = w.Write([]byte(fmt.Sprintf(
+						`{"instances":[{"id":7720,"label":%q,"actual_status":"running","intended_status":"running","cur_state":"running","gpu_name":"RTX 5090","dph_base":0.40,"dph_total":0.40,"disk_space":120,"inet_down_cost":0,"start_date":%d}],"next_token":null}`,
+						resLabel, t0.Add(-5*time.Minute).Unix(),
+					)))
+				case r.Method == "GET" && r.URL.Path == "/api/v0/charges":
+					chargesCalls.Add(1)
+					if charges503.Load() {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
+					if materialized.Load() {
+						_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"results":[{"day":%d,"type":"instance","source":"instance-7720","items":[{"type":"bwd","amount":2.00}]}]}`, dayTS)))
+						return
+					}
+					_, _ = w.Write([]byte(`{"success":true,"results":[]}`))
+				case r.Method == "POST" && r.URL.Path == "/api/v0/bundles/":
+					_, _ = w.Write([]byte(`{"offers":[{"id":773899,"gpu_name":"RTX 4090","num_gpus":1,"gpu_ram":24576,"cpu_cores_effective":8,"cpu_ram":32768,"disk_space":200,"inet_down":1000,"inet_up":1000,"inet_down_cost":0,"inet_up_cost":0,"dph_total":0.20,"dph_base":0.20,"storage_cost":0,"verified":true,"rentable":true,"rented":false,"reliability2":0.99,"cuda_max_good":12.6}]}`))
+				case r.Method == "PUT" && strings.HasPrefix(r.URL.Path, "/api/v0/asks/"):
+					rentCalls.Add(1)
+					_, _ = w.Write([]byte(`{"success":true,"new_contract":883899}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			rp, st := newFakeRunPod(t), newFakeStet(t)
+			f, _ := testFleet(t, rp, st, 2)
+			vm := newVast(srv.URL, "vast-key")
+			vm.a.sleep = func(context.Context, time.Duration) error { return nil }
+			curNow := t0
+			f.now = func() time.Time { return curNow }
+			f.o.MaxWorkers = 4
+			f.o.MaxHourly = 5.0
+			f.o.DailyBudget = 1.00
+			f.markets = []Market{vm}
+			if err := (&Arming{Armed: map[string]Armed{"vast": {At: 1}}}).save(f.o.Home); err != nil {
+				t.Fatal(err)
+			}
+			exSt := examinerState{
+				PendingRent:   true,
+				ReservedLabel: resLabel,
+				Created:       t0.Add(-5 * time.Minute),
+				Price:         0.40,
+			}
+			if err := writeExaminerState(f.o.Home, &exSt); err != nil {
+				t.Fatal(err)
+			}
+			// Initial look at t0 while PendingRent has not materialized yet -> caches chargesSyncedAt["vast"] = t0.
+			v0, err := f.look(context.Background())
+			if err != nil {
+				t.Fatalf("initial look: %v", err)
+			}
+			if chargesCalls.Load() != 1 {
+				t.Fatalf("expected 1 initial charges call, got %d", chargesCalls.Load())
+			}
+			// 5s later (< 30s billingStaleAfter), PendingRent materializes as contract 7720!
+			// First with billing 503: MUST invalidate chargesSyncedAt and fail CLOSED!
+			materialized.Store(true)
+			charges503.Store(true)
+			curNow = t0.Add(5 * time.Second)
+			err = f.refreshStaleDatedCharges(context.Background(), v0.Ledger, nil, curNow)
+			var covErr *billingCoverageError
+			if !errors.As(err, &covErr) {
+				t.Fatalf("materialized PendingRent within 30s TTL during 503 MUST fail closed with billingCoverageError, got %v", err)
+			}
+			if chargesCalls.Load() < 2 {
+				t.Fatalf("expected billing re-query for newly materialized contract 7720, got %d calls", chargesCalls.Load())
+			}
+			// Now billing recovers with $2.00 for contract 7720 (still < 30s from t0!):
+			// MUST fetch $2.00 and block creation under --daily-budget 1.00!
+			charges503.Store(false)
+			curNow = t0.Add(6 * time.Second)
+			if err := f.refreshStaleDatedCharges(context.Background(), v0.Ledger, nil, curNow); err != nil {
+				t.Fatalf("refreshStaleDatedCharges after 503 recovery: %v", err)
+			}
+			gotSpent, err := f.currentSpentToday(context.Background(), v0)
+			if err != nil {
+				t.Fatalf("currentSpentToday after materialized contract sync: %v", err)
+			}
+			if gotSpent < 2.00 {
+				t.Fatalf("expected currentSpentToday >= $2.00 after materialized contract sync, got $%.4f", gotSpent)
+			}
+			rented, err := cmdUpRentals(context.Background(), f, 1)
+			if err == nil || !strings.Contains(err.Error(), "daily budget") || len(rented) != 0 || rentCalls.Load() != 0 {
+				t.Fatalf("expected daily budget block after materialized contract $2.00 invoice, rented=%d calls=%d err=%v", len(rented), rentCalls.Load(), err)
+			}
+		})
+
+		t.Run("p2_3_standalone_midnight_rollover_during_post_teardown_billing", func(t *testing.T) {
+			day1End := time.Date(2026, 11, 28, 23, 59, 55, 0, time.UTC)
+			day2Start := time.Date(2026, 11, 29, 0, 0, 10, 0, time.UTC)
+			d1s := startOfDay(day1End).Unix()
+
+			var mu sync.Mutex
+			clock := day1End
+			nowFn := func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				return clock
+			}
+			var rented atomic.Int32
+			var chargesDates []string
+			home := t.TempDir()
+			owner := loadOrCreateExaminerOwner(home)
+			initSt := examinerState{
+				InstanceID: "7730",
+				RoundID:    "r-day1",
+				Created:    day1End.Add(-2 * time.Hour),
+				Price:      0.10,
+				APIKey:     "k1",
+				CertPEM:    "c1",
+			}
+			if err := writeExaminerState(home, &initSt); err != nil {
+				t.Fatal(err)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == "GET" && r.URL.Path == "/api/v1/instances/":
+					_, _ = w.Write([]byte(fmt.Sprintf(
+						`{"instances":[{"id":7730,"label":%q,"actual_status":"running","intended_status":"running","cur_state":"running","gpu_name":"RTX 5090","dph_base":0.10,"dph_total":0.10,"disk_space":120,"inet_down_cost":0,"start_date":%d}],"next_token":null}`,
+						examinerLabelPrefix+"-"+owner+"-r-day1-cccc3333", day1End.Add(-2*time.Hour).Unix(),
+					)))
+				case r.Method == "DELETE" && r.URL.Path == "/api/v0/instances/7730/":
+					// Clock crosses UTC midnight right as DELETE completes!
+					mu.Lock()
+					clock = day2Start
+					mu.Unlock()
+					_, _ = w.Write([]byte(`{"success":true}`))
+				case r.Method == "GET" && r.URL.Path == "/api/v0/charges":
+					sf := r.URL.Query().Get("select_filters")
+					mu.Lock()
+					chargesDates = append(chargesDates, sf)
+					mu.Unlock()
+					if strings.Contains(sf, strconv.FormatInt(d1s, 10)) {
+						_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"results":[{"day":%d,"type":"instance","source":"instance-7730","items":[{"type":"bwd","amount":2.00}]}]}`, d1s)))
+						return
+					}
+					_, _ = w.Write([]byte(`{"success":true,"results":[]}`))
+				case r.Method == "POST" && r.URL.Path == "/api/v0/bundles/":
+					_, _ = w.Write([]byte(`{"offers":[{"id":997730,"gpu_name":"RTX 5090","num_gpus":1,"gpu_ram":32768,"cpu_cores_effective":8,"cpu_ram":32768,"disk_space":200,"inet_down":1000,"inet_up":1000,"inet_down_cost":0,"inet_up_cost":0,"dph_total":0.40,"dph_base":0.40,"storage_cost":0,"verified":true,"rentable":true,"rented":false,"reliability2":0.99,"cuda_max_good":12.8,"direct_port_count":2}]}`))
+				case r.Method == "PUT" && strings.HasPrefix(r.URL.Path, "/api/v0/asks/"):
+					rented.Add(1)
+					_, _ = w.Write([]byte(`{"success":true,"new_contract":7731}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			vm := newVast(srv.URL, "vast-key")
+			vm.a.sleep = func(context.Context, time.Duration) error { return nil }
+			ex := newExaminer(ExaminerConfig{
+				Addr:     "127.0.0.1:0",
+				Model:    "test-model",
+				MaxPrice: 1.50,
+				Timeout:  time.Hour,
+			}, home, vm, nowFn, nil, false)
+			ex.onSpent = func(r podRecord) error { return appendExaminerSpend(filepath.Join(home, "spent.jsonl"), r) }
+			_, _, preAcc := snapshotFromState(initSt, home, day1End, time.Hour, 1.50)
+			err := ex.Reconcile(context.Background(), &Work{Rounds: []WorkRound{{ID: "r-day2", ExamAt: 0}}}, ExaminerBudget{
+				MaxWorkers:  2,
+				MaxHourly:   5.0,
+				DailyBudget: 1.00,
+				SpentToday:  preAcc,
+			})
+			if err != nil {
+				t.Fatalf("midnight rollover Reconcile: %v", err)
+			}
+			if rented.Load() != 1 {
+				t.Fatalf("Day 1 $2.00 charge MUST NOT block Day 2 rental after midnight rollover: rented=%d", rented.Load())
+			}
+		})
+
+		t.Run("p2_4_standalone_flushed_pending_spends_fails_closed_on_503", func(t *testing.T) {
+			t0 := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+			home := t.TempDir()
+			_ = loadOrCreateExaminerOwner(home)
+			initSt := examinerState{
+				PendingSpends: []podRecord{{
+					ID:     "7740",
+					Market: "vast",
+					For:    "examiner",
+					Cost:   0.10,
+					Start:  t0.Add(-10 * time.Minute),
+					End:    t0.Add(-5 * time.Minute),
+				}},
+			}
+			if err := writeExaminerState(home, &initSt); err != nil {
+				t.Fatal(err)
+			}
+			var rented atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == "GET" && r.URL.Path == "/api/v1/instances/":
+					_, _ = w.Write([]byte(`{"instances":[],"next_token":null}`))
+				case r.Method == "GET" && r.URL.Path == "/api/v0/charges":
+					w.WriteHeader(http.StatusServiceUnavailable)
+				case r.Method == "POST" && r.URL.Path == "/api/v0/bundles/":
+					_, _ = w.Write([]byte(`{"offers":[{"id":997740,"gpu_name":"RTX 5090","num_gpus":1,"gpu_ram":32768,"cpu_cores_effective":8,"cpu_ram":32768,"disk_space":200,"inet_down":1000,"inet_up":1000,"inet_down_cost":0,"inet_up_cost":0,"dph_total":0.40,"dph_base":0.40,"storage_cost":0,"verified":true,"rentable":true,"rented":false,"reliability2":0.99,"cuda_max_good":12.8,"direct_port_count":2}]}`))
+				case r.Method == "PUT" && strings.HasPrefix(r.URL.Path, "/api/v0/asks/"):
+					rented.Add(1)
+					_, _ = w.Write([]byte(`{"success":true,"new_contract":7741}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			vm := newVast(srv.URL, "vast-key")
+			vm.a.sleep = func(context.Context, time.Duration) error { return nil }
+			ex := newExaminer(ExaminerConfig{
+				Addr:     "127.0.0.1:0",
+				Model:    "test-model",
+				MaxPrice: 1.50,
+				Timeout:  time.Hour,
+			}, home, vm, func() time.Time { return t0 }, nil, false)
+			ex.onSpent = func(r podRecord) error { return appendExaminerSpend(filepath.Join(home, "spent.jsonl"), r) }
+			err := ex.Reconcile(context.Background(), &Work{Rounds: []WorkRound{{ID: "r-p24", ExamAt: 0}}}, ExaminerBudget{
+				MaxWorkers:  2,
+				MaxHourly:   5.0,
+				DailyBudget: 10.00,
+			})
+			var covErr *billingCoverageError
+			if !errors.As(err, &covErr) || rented.Load() != 0 {
+				t.Fatalf("flushed PendingSpends during 503 MUST fail closed with billingCoverageError: err=%v rented=%d", err, rented.Load())
+			}
+		})
+
+		t.Run("p2_5_dollars_between_clock_skew_and_p3_2_pagination_and_p3_3_merge_state", func(t *testing.T) {
+			// P2 #5: dollarsBetween on 31016d2 ledger with provider-ahead clock skew.
+			dayStart := time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)
+			startAhead := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+			localTo := time.Date(2026, 11, 28, 11, 59, 30, 0, time.UTC)
+			tsSkew := transferState{
+				HasObserved:  true,
+				DownObserved: true,
+				Down:         2.00,
+				Observed:     2.00,
+				Dated:        map[string]dayTransferCharge{"2026-11-28": {Down: 2.00}},
+			}
+			if got := tsSkew.dollarsBetween(0, true, startAhead, dayStart, localTo, false); math.Abs(got-2.00) > 1e-6 {
+				t.Fatalf("dollarsBetween under provider-ahead clock skew want $2.00, got $%.4f", got)
+			}
+
+			// P3 #2: 50-page truncated Vast charges response marks day incomplete.
+			var pageNum atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := pageNum.Add(1)
+				_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"results":[],"next_token":"tok-%d"}`, n)))
+			}))
+			defer srv.Close()
+			vm := newVast(srv.URL, "vast-key")
+			vm.a.sleep = func(context.Context, time.Duration) error { return nil }
+			res, err := vm.TransferChargesDetailed(context.Background(), dayStart, dayStart.Add(time.Hour))
+			if err == nil || !strings.Contains(err.Error(), "50 pages") {
+				t.Fatalf("50-page truncation MUST return error, got err=%v", err)
+			}
+			if res.CompleteDays["2026-11-28"] || res.DayErrors["2026-11-28"] == nil {
+				t.Fatalf("50-page truncation MUST leave CompleteDays[day]=false and populate DayErrors, got %+v", res)
+			}
+
+			// P3 #3: mergeState with non-empty other.Dated and otherEff == 0 on "starting" retains Dated.
+			var dst transferState
+			src := transferState{
+				Dated: map[string]dayTransferCharge{"2026-11-28": {Down: 2.00}},
+			}
+			now := time.Date(2026, 11, 28, 12, 5, 0, 0, time.UTC)
+			if !dst.mergeState(src, true, "starting", startAhead, now) {
+				t.Fatalf("mergeState with other.Dated on starting MUST report changed=true")
+			}
+			if got := dst.dollarsBetween(0.50, true, startAhead, dayStart, now, false); math.Abs(got-2.00) > 1e-6 {
+				t.Fatalf("mergeState starting other.Dated want $2.00, got $%.4f (dst=%+v)", got, dst)
+			}
+		})
+	})
+}

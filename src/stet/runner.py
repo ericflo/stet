@@ -276,6 +276,9 @@ def one_gpu(environ=None, index: int = 0) -> dict[str, str]:
                         f"({len(rocr_parts)} visible device{'s' if len(rocr_parts) != 1 else ''})"
                     )
                 out["ROCR_VISIBLE_DEVICES"] = rocr_parts[h_idx]
+                # Preserve explicit HIP selection on the single ROCr-exposed card so ROCm HIP never
+                # falls back to CUDA_VISIBLE_DEVICES (including when CUDA_VISIBLE_DEVICES="").
+                out["HIP_VISIBLE_DEVICES"] = "0"
             else:
                 out["ROCR_VISIBLE_DEVICES"] = rocr_val
                 out["HIP_VISIBLE_DEVICES"] = hip_tok

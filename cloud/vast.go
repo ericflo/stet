@@ -1165,12 +1165,18 @@ func vastChargeMatchesDay(startTS, endTS, dayTS float64, dayStart, nextDayStart 
 
 // TransferCharges queries Vast.ai's dated charges endpoint (GET /api/v0/charges) one UTC day at a
 // time across [from, to] (newest day first) for instance bandwidth line items (`bwd` download,
-// `bwu` upload), keyed by contract ID -> UTC day ("2006-01-02") -> dayTransferCharge. Querying
-// per UTC day prevents Vast's contract-grouped multi-day responses from attributing midnight-spanning
-// transfer lines solely to their first day. Uses single-attempt non-blocking reads (`doOnce`) so
-// provider rate limits never stall teardown; returns (nil, nil) if the endpoint is absent (HTTP
-// 404/405/501), and returns any partial per-day totals gathered alongside the first error.
+// `bwu` upload), keyed by contract ID -> UTC day ("2006-01-02") -> dayTransferCharge.
 func (m *vastMarket) TransferCharges(ctx context.Context, from, to time.Time) (map[string]map[string]dayTransferCharge, error) {
+	res, err := m.TransferChargesDetailed(ctx, from, to)
+	return res.ByContract, err
+}
+
+// TransferChargesDetailed queries Vast.ai's dated charges endpoint (GET /api/v0/charges) one UTC
+// day at a time across [from, to] (newest day first) and reports per-day completeness so a
+// historical day failure (e.g. 404 or 429 on yesterday) never discards a successful current-day
+// response or falsely blocks today's admission. Only returns Unsupported=true (nil error) when
+// the very first query (toDay, page 0) answers 404/405/501 (endpoint absent).
+func (m *vastMarket) TransferChargesDetailed(ctx context.Context, from, to time.Time) (datedChargesResult, error) {
 	fromDay := startOfDay(from)
 	toDay := startOfDay(to)
 	if toDay.Before(fromDay) {
@@ -1193,6 +1199,8 @@ func (m *vastMarket) TransferCharges(ctx context.Context, from, to time.Time) (m
 		Items      []vastChargeItem `json:"items"`
 	}
 	outMap := map[string]map[string]dayTransferCharge{}
+	completeDays := map[string]bool{}
+	dayErrors := map[string]error{}
 	addCharge := func(cid, dayKey, kind string, amount float64) {
 		if cid == "" || !validRate(amount) {
 			return
@@ -1212,6 +1220,7 @@ func (m *vastMarket) TransferCharges(ctx context.Context, from, to time.Time) (m
 		outMap[cid][dayKey] = cur
 	}
 	var firstErr error
+	succeededAnyPage := false
 	for day := toDay; !day.Before(fromDay); day = day.AddDate(0, 0, -1) {
 		dayStart := day.Unix()
 		nextDayStart := day.AddDate(0, 0, 1).Unix()
@@ -1226,9 +1235,15 @@ func (m *vastMarket) TransferCharges(ctx context.Context, from, to time.Time) (m
 			},
 		})
 		if err != nil {
-			return outMap, err
+			dayErrors[dayKey] = err
+			if firstErr == nil {
+				firstErr = err
+			}
+			return datedChargesResult{ByContract: outMap, CompleteDays: completeDays, DayErrors: dayErrors}, firstErr
 		}
 		after := ""
+		dayOK := true
+		completedPages := false
 		for page := 0; page < 50; page++ {
 			q := url.Values{
 				"select_filters": {string(filters)},
@@ -1246,17 +1261,21 @@ func (m *vastMarket) TransferCharges(ctx context.Context, from, to time.Time) (m
 			}
 			status, err := m.a.doOnce(ctx, "GET", "/api/v0/charges?"+q.Encode(), nil, &resp)
 			if err != nil {
-				if status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented {
-					return nil, nil
+				if !succeededAnyPage && page == 0 && day.Equal(toDay) &&
+					(status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented) {
+					return datedChargesResult{Unsupported: true}, nil
 				}
+				dayOK = false
+				dayErrors[dayKey] = err
 				if firstErr == nil {
 					firstErr = err
 				}
 				if status == 0 || status == http.StatusTooManyRequests || status >= 500 || ctx.Err() != nil {
-					return outMap, firstErr
+					return datedChargesResult{ByContract: outMap, CompleteDays: completeDays, DayErrors: dayErrors}, firstErr
 				}
 				break
 			}
+			succeededAnyPage = true
 			rows := resp.Results
 			if len(rows) == 0 && len(resp.Charges) > 0 {
 				rows = resp.Charges
@@ -1296,12 +1315,24 @@ func (m *vastMarket) TransferCharges(ctx context.Context, from, to time.Time) (m
 				}
 			}
 			if resp.NextToken == nil || *resp.NextToken == "" || *resp.NextToken == after {
+				completedPages = true
 				break
 			}
 			after = *resp.NextToken
 		}
+		if dayOK && !completedPages {
+			dayOK = false
+			truncErr := fmt.Errorf("Vast.ai charges pagination for %s exceeded 50 pages", dayKey)
+			dayErrors[dayKey] = truncErr
+			if firstErr == nil {
+				firstErr = truncErr
+			}
+		}
+		if dayOK {
+			completeDays[dayKey] = true
+		}
 	}
-	return outMap, firstErr
+	return datedChargesResult{ByContract: outMap, CompleteDays: completeDays, DayErrors: dayErrors}, firstErr
 }
 
 func (m *vastMarket) EndExaminer(ctx context.Context, id string) error {
