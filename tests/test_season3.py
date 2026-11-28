@@ -6687,3 +6687,153 @@ def test_review36_local_unsandboxed_curator_gpu_and_device_order(corpus, monkeyp
     assert bench._gpu_device_token(0, {"CUDA_VISIBLE_DEVICES": "GPU-1234abcd", "CUDA_DEVICE_ORDER": "PCI_BUS_ID"}) == "GPU-1234abcd"
     unit = service.unit_text("/x/stet", environ={"CUDA_VISIBLE_DEVICES": "2,0", "CUDA_DEVICE_ORDER": "PCI_BUS_ID"})
     assert 'Environment="CUDA_DEVICE_ORDER=PCI_BUS_ID"' in unit
+
+
+def test_review37_rocm_visible_devices_child_env_and_bench_token(corpus, monkeypatch, tmp_path):
+    """Review 37 P2 #5: Local ROCm practice MUST preserve ROCR_VISIBLE_DEVICES (including nested
+    ROCR -> HIP masks) in child curator processes, isolate bench cache tokens across ROCR masks,
+    and carry ROCR_VISIBLE_DEVICES into systemd service units."""
+    import json as _json
+
+    from stet import bench, runner, service
+    from stet.runner import HarnessError, run_editor
+    from stet.spec import practice_round
+
+    s3 = load_season("s3")
+    rnd = practice_round(s3, 0)
+    scale = s3.scale("nano")
+
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    (bundle / "curator.py").write_text(
+        "import json, os\n"
+        "from stet.curator import Task\n"
+        "print('CHILD_ENV', json.dumps({\n"
+        "    'CUDA_VISIBLE_DEVICES': os.environ.get('CUDA_VISIBLE_DEVICES'),\n"
+        "    'HIP_VISIBLE_DEVICES': os.environ.get('HIP_VISIBLE_DEVICES'),\n"
+        "    'ROCR_VISIBLE_DEVICES': os.environ.get('ROCR_VISIBLE_DEVICES'),\n"
+        "}))\n"
+        "Task.from_env().write([0])\n"
+    )
+
+    def _parse_child_env(log_tail: str) -> dict:
+        for line in log_tail.splitlines():
+            if line.startswith("CHILD_ENV "):
+                return _json.loads(line[len("CHILD_ENV "):])
+        raise AssertionError(f"CHILD_ENV missing from log_tail:\n{log_tail}")
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("CUDA_DEVICE_ORDER", raising=False)
+    monkeypatch.setattr(runner, "_gpu_total", {})
+
+    # 1. Single-card ROCR_VISIBLE_DEVICES=0 and ROCR_VISIBLE_DEVICES=1 are preserved (NOT dropped or replaced with HIP_VISIBLE_DEVICES=0).
+    for card in ("0", "1"):
+        monkeypatch.setenv("ROCR_VISIBLE_DEVICES", card)
+        run = run_editor(bundle, "python curator.py", corpus, rnd, scale, tmp_path / f"w-rocr-{card}", 30, sandbox="none", gpu=0)
+        assert run.status == "ok", run.log_tail
+        env = _parse_child_env(run.log_tail)
+        assert env["ROCR_VISIBLE_DEVICES"] == card, env
+        assert env["HIP_VISIBLE_DEVICES"] is None, env
+        assert env["CUDA_VISIBLE_DEVICES"] is None, env
+
+    # 2. Multi-card ROCR_VISIBLE_DEVICES=2,1 selects physical card 1 for gpu=1, and CPU run (gpu=None) preserves mask.
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "2,1")
+    run1 = run_editor(bundle, "python curator.py", corpus, rnd, scale, tmp_path / "w-rocr-21-g1", 30, sandbox="none", gpu=1)
+    assert run1.status == "ok", run1.log_tail
+    assert _parse_child_env(run1.log_tail) == {"CUDA_VISIBLE_DEVICES": None, "HIP_VISIBLE_DEVICES": None, "ROCR_VISIBLE_DEVICES": "1"}
+    run_cpu = run_editor(bundle, "python curator.py", corpus, rnd, scale, tmp_path / "w-rocr-cpu", 30, sandbox="none", gpu=None)
+    assert run_cpu.status == "ok", run_cpu.log_tail
+    assert _parse_child_env(run_cpu.log_tail)["ROCR_VISIBLE_DEVICES"] == "2,1"
+
+    # 3. Nested ROCR_VISIBLE_DEVICES=2,1,0 + HIP_VISIBLE_DEVICES=2,0 resolves directly to single physical ROCR card.
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "2,1,0")
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "2,0")
+    run_n0 = run_editor(bundle, "python curator.py", corpus, rnd, scale, tmp_path / "w-nest-0", 30, sandbox="none", gpu=0)
+    assert run_n0.status == "ok", run_n0.log_tail
+    assert _parse_child_env(run_n0.log_tail) == {"CUDA_VISIBLE_DEVICES": None, "HIP_VISIBLE_DEVICES": None, "ROCR_VISIBLE_DEVICES": "0"}
+    run_n1 = run_editor(bundle, "python curator.py", corpus, rnd, scale, tmp_path / "w-nest-1", 30, sandbox="none", gpu=1)
+    assert run_n1.status == "ok", run_n1.log_tail
+    assert _parse_child_env(run_n1.log_tail) == {"CUDA_VISIBLE_DEVICES": None, "HIP_VISIBLE_DEVICES": None, "ROCR_VISIBLE_DEVICES": "2"}
+
+    # 4. Out-of-range and empty ROCR masks fail cleanly (including mixed empty ROCR + non-empty HIP).
+    monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "1")
+    with pytest.raises(HarnessError, match="out of range"):
+        run_editor(bundle, "python curator.py", corpus, rnd, scale, tmp_path / "w-oor", 30, sandbox="none", gpu=1)
+
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "")
+    run_empty = run_editor(bundle, "python curator.py", corpus, rnd, scale, tmp_path / "w-empty0", 30, sandbox="none", gpu=0)
+    assert run_empty.status == "ok", run_empty.log_tail
+    assert _parse_child_env(run_empty.log_tail)["ROCR_VISIBLE_DEVICES"] == ""
+    with pytest.raises(HarnessError, match="0 visible devices"):
+        run_editor(bundle, "python curator.py", corpus, rnd, scale, tmp_path / "w-empty1", 30, sandbox="none", gpu=1)
+
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "0,1")
+    assert runner.one_gpu({"ROCR_VISIBLE_DEVICES": "", "HIP_VISIBLE_DEVICES": "0,1"}, index=0) == {"ROCR_VISIBLE_DEVICES": ""}
+    with pytest.raises(HarnessError, match="0 visible devices"):
+        runner.one_gpu({"ROCR_VISIBLE_DEVICES": "", "HIP_VISIBLE_DEVICES": "0,1"}, index=1)
+
+    # 5. bench._gpu_device_token & bench.saved cache isolation across ROCR_VISIBLE_DEVICES=0 vs 1.
+    assert bench._gpu_device_token(0, {"ROCR_VISIBLE_DEVICES": "0"}) == "0"
+    assert bench._gpu_device_token(0, {"ROCR_VISIBLE_DEVICES": "1"}) == "1"
+    assert bench._gpu_device_token(0, {"ROCR_VISIBLE_DEVICES": "2,1,0", "HIP_VISIBLE_DEVICES": "2,0"}) == "0"
+    assert bench._gpu_device_token(1, {"ROCR_VISIBLE_DEVICES": "2,1,0", "HIP_VISIBLE_DEVICES": "2,0"}) == "2"
+
+    import time as _time
+
+    monkeypatch.setenv("STET_CONFIG", str(tmp_path / "cfg"))
+    monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "0")
+    monkeypatch.setattr(bench, "_cuda_index", lambda device=None: 0)
+    monkeypatch.setattr(
+        bench,
+        "facts",
+        lambda device=None: {
+            "cores": 8,
+            "memory_gb": 64.0,
+            "gpu": "AMD RX 7900 XTX",
+            "gpu_memory_gb": 24.0,
+            "backend": "rocm",
+            "gpu_device": bench._gpu_device_token(0),
+            "disk_gb": 300.0,
+        },
+    )
+    bench.save({**bench.facts("cuda:0"), "gpu_tokens_per_second": 420_000, "cpu_mb_per_second": 500.0, "at": int(_time.time())}, device="cuda:0")
+    assert bench.saved(device="cuda:0") is not None and bench.saved(device="cuda:0")["gpu_tokens_per_second"] == 420_000
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "1")
+    assert bench.saved(device="cuda:0") is None, "bench cache collided across ROCR_VISIBLE_DEVICES=0 and ROCR_VISIBLE_DEVICES=1"
+
+    # 6. service.unit_text preserves ROCR_VISIBLE_DEVICES.
+    unit = service.unit_text("/x/stet", environ={"ROCR_VISIBLE_DEVICES": "1"})
+    assert 'Environment="ROCR_VISIBLE_DEVICES=1"' in unit
+
+    # 7. Gate 4 hardening: gpu_total_bytes distinguishes unset (None) vs empty ("") masks,
+    #    _gpu_device_token honors backend="rocm" (and avoids CUDA+ROCm collisions when backend=""),
+    #    and one_gpu resolves mixed CUDA_VISIBLE_DEVICES + ROCR_VISIBLE_DEVICES cleanly for both vendors.
+    monkeypatch.setattr(runner, "_gpu_total", {})
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("ROCR_VISIBLE_DEVICES", raising=False)
+    import os as _os
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.cuda = types.SimpleNamespace(
+        is_available=lambda: _os.environ.get("ROCR_VISIBLE_DEVICES") != "",
+        mem_get_info=lambda idx: (16 * 2**30, 24 * 2**30),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    assert runner.gpu_total_bytes(0) == 24 * 2**30
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "")
+    assert runner.gpu_total_bytes(0) == 0, "gpu_total_bytes conflated unset ROCR_VISIBLE_DEVICES with empty ''"
+
+    assert bench._gpu_device_token(0, {"CUDA_VISIBLE_DEVICES": "0", "ROCR_VISIBLE_DEVICES": "0"}, backend="rocm") == "0"
+    assert bench._gpu_device_token(0, {"CUDA_VISIBLE_DEVICES": "0", "ROCR_VISIBLE_DEVICES": "1"}, backend="rocm") == "1"
+    assert bench._gpu_device_token(0, {"CUDA_VISIBLE_DEVICES": "0", "ROCR_VISIBLE_DEVICES": "0"}) != bench._gpu_device_token(
+        0, {"CUDA_VISIBLE_DEVICES": "0", "ROCR_VISIBLE_DEVICES": "1"}
+    )
+    assert runner.one_gpu({"CUDA_VISIBLE_DEVICES": "0,1", "ROCR_VISIBLE_DEVICES": "2,1"}, index=1) == {
+        "CUDA_VISIBLE_DEVICES": "1",
+        "ROCR_VISIBLE_DEVICES": "1",
+        "HIP_VISIBLE_DEVICES": "0",
+    }

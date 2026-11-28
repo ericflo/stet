@@ -69,20 +69,69 @@ def _cuda_index(device=None) -> int | None:
     return None
 
 
-def _gpu_device_token(index: int, environ=None) -> str:
-    """Physical GPU token for logical `index` under CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES."""
+def _gpu_device_token(index: int, environ=None, backend: str = "") -> str:
+    """Physical GPU token for logical `index` under CUDA / ROCR / HIP visible-device masks."""
     env = os.environ if environ is None else environ
     order = str(env.get("CUDA_DEVICE_ORDER") or "").strip()
     suffix = f"@{order}" if order else ""
-    for name in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"):
-        value = str(env.get(name) or "").strip()
-        if value:
-            parts = [p.strip() for p in value.split(",") if p.strip()]
-            if 0 <= index < len(parts):
-                tok = parts[index]
+
+    def _parts(name: str) -> list[str]:
+        val = str(env.get(name) or "").strip()
+        return [p.strip() for p in val.split(",") if p.strip()] if val else []
+
+    cuda_set = env.get("CUDA_VISIBLE_DEVICES") is not None
+    rocr_set = env.get("ROCR_VISIBLE_DEVICES") is not None
+    hip_set = env.get("HIP_VISIBLE_DEVICES") is not None
+    cuda_parts = _parts("CUDA_VISIBLE_DEVICES")
+    rocr_parts = _parts("ROCR_VISIBLE_DEVICES")
+    hip_parts = _parts("HIP_VISIBLE_DEVICES")
+
+    def _cuda_tok() -> str:
+        if cuda_set and not cuda_parts:
+            return f"cuda:{index}{suffix}"
+        if cuda_parts:
+            if 0 <= index < len(cuda_parts):
+                tok = cuda_parts[index]
                 # UUID/MIG tokens are independent of CUDA_DEVICE_ORDER; numeric masks depend on it.
                 return f"{tok}{suffix}" if tok.isdigit() else tok
             return f"cuda:{index}{suffix}"
+        return f"{index}{suffix}"
+
+    def _rocm_tok() -> str:
+        # On ROCm, ROCR_VISIBLE_DEVICES filters physical GPUs first; HIP_VISIBLE_DEVICES (or
+        # CUDA_VISIBLE_DEVICES when HIP_VISIBLE_DEVICES is unset) indexes into that list.
+        eff_hip_set = hip_set or cuda_set
+        eff_hip_parts = hip_parts if hip_set else cuda_parts
+        if (rocr_set and not rocr_parts) or (eff_hip_set and not eff_hip_parts):
+            return f"cuda:{index}"
+        if rocr_parts and eff_hip_parts:
+            if 0 <= index < len(eff_hip_parts):
+                hip_tok = eff_hip_parts[index]
+                if hip_tok.isdigit() and 0 <= int(hip_tok) < len(rocr_parts):
+                    return rocr_parts[int(hip_tok)]
+                return f"rocr:{','.join(rocr_parts)}/hip:{hip_tok}"
+            return f"cuda:{index}"
+        if rocr_parts:
+            if 0 <= index < len(rocr_parts):
+                return rocr_parts[index]
+            return f"cuda:{index}"
+        if eff_hip_parts:
+            if 0 <= index < len(eff_hip_parts):
+                return eff_hip_parts[index]
+            return f"cuda:{index}"
+        return f"{index}"
+
+    if backend == "rocm":
+        return _rocm_tok()
+    if backend == "cuda":
+        return _cuda_tok()
+    # Unspecified backend: avoid collisions when both CUDA and ROCm masks are present.
+    if cuda_parts and (rocr_set or hip_set):
+        return f"cuda:{_cuda_tok()}|rocm:{_rocm_tok()}"
+    if cuda_parts:
+        return _cuda_tok()
+    if rocr_set or hip_set:
+        return _rocm_tok()
     return f"{index}{suffix}"
 
 
@@ -205,7 +254,7 @@ def facts(device=None) -> dict:
                 out["gpu"] = torch.cuda.get_device_name(idx)
                 out["gpu_memory_gb"] = round(torch.cuda.mem_get_info(idx)[1] / 2**30, 1)
                 out["backend"] = "rocm" if getattr(torch.version, "hip", None) else "cuda"
-                out["gpu_device"] = _gpu_device_token(idx)
+                out["gpu_device"] = _gpu_device_token(idx, backend=out["backend"])
         except ImportError:
             pass
     cache = cache_dir()
@@ -305,7 +354,7 @@ def save(m: dict, device=None) -> None:
     if not entry.get("gpu_device") and device is not None:
         idx = _cuda_index(device)
         if idx is not None:
-            entry["gpu_device"] = _gpu_device_token(idx)
+            entry["gpu_device"] = _gpu_device_token(idx, backend=str(entry.get("backend") or ""))
     by_device: dict[str, dict] = {}
     try:
         old = json.loads(f.read_text())

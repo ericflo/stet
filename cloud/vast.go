@@ -1252,7 +1252,7 @@ func (m *vastMarket) TransferCharges(ctx context.Context, from, to time.Time) (m
 				if firstErr == nil {
 					firstErr = err
 				}
-				if status == http.StatusTooManyRequests || ctx.Err() != nil {
+				if status == 0 || status == http.StatusTooManyRequests || status >= 500 || ctx.Err() != nil {
 					return outMap, firstErr
 				}
 				break

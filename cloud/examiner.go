@@ -937,6 +937,10 @@ func examinerSnapshotBilling(
 }
 
 func snapshotFromState(st examinerState, home string, now time.Time, timeout time.Duration, maxPrice float64) (live int, hourly float64, accrued float64) {
+	return snapshotFromStateWithDated(st, home, now, timeout, maxPrice, nil)
+}
+
+func snapshotFromStateWithDated(st examinerState, home string, now time.Time, timeout time.Duration, maxPrice float64, datedFor func(id string) map[string]dayTransferCharge) (live int, hourly float64, accrued float64) {
 	fallbackRate := maxPrice
 	if !validRate(fallbackRate) {
 		fallbackRate = 1.50
@@ -1012,6 +1016,14 @@ func snapshotFromState(st examinerState, home string, now time.Time, timeout tim
 			if startForTransfer.IsZero() {
 				startForTransfer = now
 			}
+			if datedFor != nil && st.InstanceID != "" {
+				if days := datedFor(st.InstanceID); len(days) > 0 {
+					tsCopy := ts.clone()
+					if tsCopy.mergeDatedCharges(days, startForTransfer, now) {
+						ts = tsCopy
+					}
+				}
+			}
 			h, computeAcc := examinerSnapshotBilling(
 				rate, diskCost, diskCostUnknown, transfer,
 				created, obs, stopped, offline, unconfirmed, stoppedAt, stoppedSeen, resumeAt, segments,
@@ -1041,6 +1053,14 @@ func snapshotFromState(st examinerState, home string, now time.Time, timeout tim
 		if startForTransfer.IsZero() {
 			startForTransfer = now
 		}
+		if datedFor != nil {
+			if days := datedFor(u.ID); len(days) > 0 {
+				tsCopy := ts.clone()
+				if tsCopy.mergeDatedCharges(days, startForTransfer, now) {
+					ts = tsCopy
+				}
+			}
+		}
 		h, computeAcc := examinerSnapshotBilling(
 			rate, u.DiskCost, u.DiskCostUnknown, transfer,
 			u.Created, u.ObservedLiveAt, u.Stopped, u.Offline, u.Unconfirmed, u.StoppedAt, u.StoppedSeen, u.ResumeAt, u.Segments,
@@ -1055,17 +1075,32 @@ func snapshotFromState(st examinerState, home string, now time.Time, timeout tim
 			if !validRate(cp.Cost) {
 				cp.Cost = fallbackRate
 			}
-			end := cp.End
-			if end.IsZero() {
-				end = now
+			if cp.End.IsZero() {
+				cp.End = now
 			}
-			accrued += cp.dollarsBetween(dayStart, end)
+			windowEnd := now
+			if cp.End.After(windowEnd) {
+				windowEnd = cp.End
+			}
+			if datedFor != nil {
+				if days := datedFor(cp.ID); len(days) > 0 {
+					tsCopy := cp.transferState().clone()
+					if tsCopy.mergeDatedCharges(days, cp.Start, now) {
+						cp.setTransferState(tsCopy)
+					}
+				}
+			}
+			accrued += cp.dollarsBetween(dayStart, windowEnd)
 		}
 	}
 	return live, hourly, accrued
 }
 
 func activeExaminerFromDisk(home string, now time.Time, timeout time.Duration, maxPrice float64) (live int, hourly float64, accrued float64, err error) {
+	return activeExaminerFromDiskWithDated(home, now, timeout, maxPrice, nil)
+}
+
+func activeExaminerFromDiskWithDated(home string, now time.Time, timeout time.Duration, maxPrice float64, datedFor func(id string) map[string]dayTransferCharge) (live int, hourly float64, accrued float64, err error) {
 	st, err := readExaminerStateErr(home)
 	if err != nil {
 		return 0, 0, 0, err
@@ -1073,7 +1108,7 @@ func activeExaminerFromDisk(home string, now time.Time, timeout time.Duration, m
 	if st == nil {
 		return 0, 0, 0, nil
 	}
-	live, hourly, accrued = snapshotFromState(*st, home, now, timeout, maxPrice)
+	live, hourly, accrued = snapshotFromStateWithDated(*st, home, now, timeout, maxPrice, datedFor)
 	return live, hourly, accrued, nil
 }
 
@@ -1939,7 +1974,27 @@ func (e *Examiner) updateUnresolved(owned []ExaminerInstance, ended map[string]b
 // active examiner, pre-rental reservation, or unresolved owned orphan managed by this controller
 // (plus any terminal charges pending durable flush to spent.jsonl). Returns a non-nil error if
 // examiner.json / examiner-owner cannot be read cleanly.
+func (e *Examiner) StateSnapshot() (*examinerState, error) {
+	if e == nil {
+		return nil, nil
+	}
+	if err := e.ensureLoaded(); err != nil {
+		return nil, err
+	}
+	e.mu.RLock()
+	st := e.cloneStateLocked()
+	e.mu.RUnlock()
+	if examinerStateEmpty(&st) {
+		return nil, nil
+	}
+	return &st, nil
+}
+
 func (e *Examiner) ActiveSnapshot(now time.Time) (live int, hourly float64, accrued float64, err error) {
+	return e.ActiveSnapshotWithDated(now, nil)
+}
+
+func (e *Examiner) ActiveSnapshotWithDated(now time.Time, datedFor func(id string) map[string]dayTransferCharge) (live int, hourly float64, accrued float64, err error) {
 	if e == nil {
 		return 0, 0, 0, nil
 	}
@@ -1949,7 +2004,7 @@ func (e *Examiner) ActiveSnapshot(now time.Time) (live int, hourly float64, accr
 	e.mu.RLock()
 	st := e.cloneStateLocked()
 	e.mu.RUnlock()
-	live, hourly, accrued = snapshotFromState(st, e.home, now, e.cfg.Timeout, e.cfg.MaxPrice)
+	live, hourly, accrued = snapshotFromStateWithDated(st, e.home, now, e.cfg.Timeout, e.cfg.MaxPrice, datedFor)
 	return live, hourly, accrued, nil
 }
 
@@ -2981,11 +3036,12 @@ func (e *Examiner) promoteReservedInstance(saved *examinerState, inst ExaminerIn
 
 // syncDatedCharges reconciles provider-reported dated bandwidth charges (e.g. Vast.ai
 // GET /api/v0/charges) exclusively onto owned examiner contracts (active saved instance, listed
-// owned instances, Unresolved orphans, and PendingSpends). Unrelated account contracts are ignored.
-func (e *Examiner) syncDatedCharges(ctx context.Context, saved *examinerState, insts []ExaminerInstance, now time.Time) bool {
+// or just-ended owned instances, Unresolved orphans, and PendingSpends). Unrelated account
+// contracts are ignored. Reports whether persisted state changed and any billing query error.
+func (e *Examiner) syncDatedCharges(ctx context.Context, saved *examinerState, insts []ExaminerInstance, now time.Time) (bool, error) {
 	tcLookup, ok := e.prov.(transferChargesLookup)
 	if !ok {
-		return false
+		return false, nil
 	}
 	from := startOfDay(now)
 	minLookback := from.AddDate(0, 0, -7)
@@ -2996,22 +3052,24 @@ func (e *Examiner) syncDatedCharges(ctx context.Context, saved *examinerState, i
 			}
 		}
 	}
-	considerStart(saved.Created)
+	if saved != nil {
+		considerStart(saved.Created)
+		for _, u := range saved.Unresolved {
+			considerStart(u.Created)
+		}
+		for _, p := range saved.PendingSpends {
+			considerStart(p.Start)
+		}
+	}
 	for _, inst := range insts {
 		considerStart(inst.Created)
-	}
-	for _, u := range saved.Unresolved {
-		considerStart(u.Created)
-	}
-	for _, p := range saved.PendingSpends {
-		considerStart(p.Start)
 	}
 	if from.Before(minLookback) {
 		from = minLookback
 	}
-	byContract, _ := tcLookup.TransferCharges(ctx, from, now)
+	byContract, err := tcLookup.TransferCharges(ctx, from, now)
 	if len(byContract) == 0 {
-		return false
+		return false, err
 	}
 	stateChanged := false
 	for i := range insts {
@@ -3022,7 +3080,7 @@ func (e *Examiner) syncDatedCharges(ctx context.Context, saved *examinerState, i
 			}
 		}
 	}
-	if saved.InstanceID != "" {
+	if saved != nil && saved.InstanceID != "" {
 		if days := byContract[saved.InstanceID]; len(days) > 0 {
 			ts := saved.transferState().clone()
 			if ts.mergeDatedCharges(days, saved.Created, now) {
@@ -3031,25 +3089,27 @@ func (e *Examiner) syncDatedCharges(ctx context.Context, saved *examinerState, i
 			}
 		}
 	}
-	for i := range saved.Unresolved {
-		if days := byContract[saved.Unresolved[i].ID]; len(days) > 0 {
-			ts := saved.Unresolved[i].transferState().clone()
-			if ts.mergeDatedCharges(days, saved.Unresolved[i].Created, now) {
-				saved.Unresolved[i].setTransferState(ts)
-				stateChanged = true
+	if saved != nil {
+		for i := range saved.Unresolved {
+			if days := byContract[saved.Unresolved[i].ID]; len(days) > 0 {
+				ts := saved.Unresolved[i].transferState().clone()
+				if ts.mergeDatedCharges(days, saved.Unresolved[i].Created, now) {
+					saved.Unresolved[i].setTransferState(ts)
+					stateChanged = true
+				}
+			}
+		}
+		for i := range saved.PendingSpends {
+			if days := byContract[saved.PendingSpends[i].ID]; len(days) > 0 {
+				ts := saved.PendingSpends[i].transferState().clone()
+				if ts.mergeDatedCharges(days, saved.PendingSpends[i].Start, now) {
+					saved.PendingSpends[i].setTransferState(ts)
+					stateChanged = true
+				}
 			}
 		}
 	}
-	for i := range saved.PendingSpends {
-		if days := byContract[saved.PendingSpends[i].ID]; len(days) > 0 {
-			ts := saved.PendingSpends[i].transferState().clone()
-			if ts.mergeDatedCharges(days, saved.PendingSpends[i].Start, now) {
-				saved.PendingSpends[i].setTransferState(ts)
-				stateChanged = true
-			}
-		}
-	}
-	if stateChanged {
+	if stateChanged && saved != nil && !e.dryRun {
 		e.mu.Lock()
 		if e.state.InstanceID != "" && e.state.InstanceID == saved.InstanceID {
 			if days := byContract[e.state.InstanceID]; len(days) > 0 {
@@ -3077,7 +3137,7 @@ func (e *Examiner) syncDatedCharges(ctx context.Context, saved *examinerState, i
 		}
 		e.mu.Unlock()
 	}
-	return stateChanged
+	return stateChanged, err
 }
 
 // Reconcile brings the ephemeral 1x RTX 5090 examiner in line with /admin/work:
@@ -3140,23 +3200,80 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 		}
 		listedIDs[insts[i].ID] = true
 	}
-	chargesSyncedAt := now
-	if e.syncDatedCharges(ctx, &saved, insts, now) {
-		prevUnresolved = cloneExaminerInstances(saved.Unresolved)
-		if !e.dryRun && loadErr == nil {
-			e.mu.RLock()
-			stCopy := e.cloneStateLocked()
-			e.mu.RUnlock()
-			if serr := e.saveState(&stCopy); serr != nil && spendErr == nil {
-				spendErr = fmt.Errorf("saving reconciled examiner dated transfer charges: %w", serr)
+	type endedRecord struct {
+		inst          ExaminerInstance
+		fallbackStart time.Time
+		fallbackPrice float64
+		roundID       string
+		why           string
+		missingInst   bool
+		missingSaved  bool
+		matchesSaved  bool
+	}
+	confirmMissingUnresolvedDeletes := func(prevU, listed []ExaminerInstance, skipID, why string) (still []ExaminerInstance, ended []endedRecord, endErr error) {
+		if len(prevU) == 0 || e.dryRun {
+			return nil, nil, nil
+		}
+		lIDs := make(map[string]bool, len(listed))
+		for _, inst := range listed {
+			lIDs[inst.ID] = true
+		}
+		for _, prev := range prevU {
+			if prev.ID == "" || prev.ID == skipID || lIDs[prev.ID] {
+				continue
+			}
+			if err := e.prov.EndExaminer(ctx, prev.ID); err != nil {
+				prev.Unconfirmed = true
+				still = append(still, prev)
+				e.say("could not confirm termination of missing examiner GPU (machine %s): %v", prev.ID, err)
+				if endErr == nil {
+					endErr = fmt.Errorf("confirming termination of missing examiner GPU %s: %w", prev.ID, err)
+				}
+				continue
+			}
+			ended = append(ended, endedRecord{inst: prev, why: why, missingInst: true})
+		}
+		return still, ended, endErr
+	}
+	reconcilePostTeardownBilling := func(ended []endedRecord, failed []ExaminerInstance, activeInst *ExaminerInstance) (stateChanged bool, syncErr error) {
+		syncList := make([]ExaminerInstance, 0, len(ended)+len(failed)+1)
+		endedIdx := make([]int, len(ended))
+		for i := range ended {
+			if ended[i].missingSaved {
+				endedIdx[i] = -1
+				continue
+			}
+			endedIdx[i] = len(syncList)
+			syncList = append(syncList, ended[i].inst)
+		}
+		failedBase := len(syncList)
+		syncList = append(syncList, failed...)
+		activeIdx := -1
+		if activeInst != nil {
+			activeIdx = len(syncList)
+			syncList = append(syncList, *activeInst)
+		}
+		stateChanged, syncErr = e.syncDatedCharges(ctx, &saved, syncList, now)
+		for i := range ended {
+			if idx := endedIdx[i]; idx >= 0 {
+				ended[i].inst = syncList[idx]
 			}
 		}
+		for i := range failed {
+			failed[i] = syncList[failedBase+i]
+		}
+		if activeIdx >= 0 && activeInst != nil {
+			*activeInst = syncList[activeIdx]
+		}
+		return stateChanged, syncErr
 	}
 
-	// Case 1: no open round needs an exam -> tear down every owned examiner instance immediately.
+	// Case 1: no open round needs an exam -> tear down every owned examiner instance FIRST,
+	// before reconciling dated billing, so a stalled billing endpoint never delays DELETE.
 	if needRound == "" {
 		var firstEndErr error
 		var failedEnds []ExaminerInstance
+		var endedQueue []endedRecord
 		endedSaved := false
 		for _, inst := range insts {
 			matchesSaved := (saved.InstanceID != "" && inst.ID == saved.InstanceID) ||
@@ -3206,13 +3323,10 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 				dur = 0
 			}
 			e.say("ended examiner GPU (machine %s, up %s): exam posted", inst.ID, dur)
-			if rerr := e.recordEnded(inst, fallbackStart, fallbackPrice, rid, "exam posted"); rerr != nil && spendErr == nil {
-				spendErr = rerr
-			}
-			if matchesSaved {
-				e.clearState()
-				saved, wasReady, wasUpstream = examinerState{}, false, ""
-			}
+			endedQueue = append(endedQueue, endedRecord{
+				inst: inst, fallbackStart: fallbackStart, fallbackPrice: fallbackPrice,
+				roundID: rid, why: "exam posted", matchesSaved: matchesSaved,
+			})
 		}
 		if e.dryRun {
 			if saved.InstanceID != "" && !listedIDs[saved.InstanceID] {
@@ -3220,13 +3334,11 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 			}
 			return loadErr
 		}
-		stillUnresolved, _, _, uEndErr, uSpendErr := e.confirmMissingUnresolved(ctx, prevUnresolved, insts, saved.InstanceID, "unresolved examiner orphan confirmed ended during idle cleanup")
+		stillUnresolved, endedMissing, uEndErr := confirmMissingUnresolvedDeletes(prevUnresolved, insts, saved.InstanceID, "unresolved examiner orphan confirmed ended during idle cleanup")
 		failedEnds = append(failedEnds, stillUnresolved...)
+		endedQueue = append(endedQueue, endedMissing...)
 		if uEndErr != nil && firstEndErr == nil {
 			firstEndErr = uEndErr
-		}
-		if uSpendErr != nil && spendErr == nil {
-			spendErr = uSpendErr
 		}
 		if saved.InstanceID != "" && !endedSaved && !listedIDs[saved.InstanceID] {
 			if err := e.prov.EndExaminer(ctx, saved.InstanceID); err != nil {
@@ -3236,12 +3348,40 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 					firstEndErr = fmt.Errorf("ending missing examiner GPU %s: %w", saved.InstanceID, err)
 				}
 			} else {
-				if rerr := e.recordMissingSaved(saved, "examiner confirmed ended during idle cleanup"); rerr != nil && spendErr == nil {
-					spendErr = rerr
+				endedQueue = append(endedQueue, endedRecord{why: "examiner confirmed ended during idle cleanup", missingSaved: true, matchesSaved: true})
+				endedSaved = true
+			}
+		}
+		// Reconcile dated billing AFTER all DELETE calls have completed.
+		if len(endedQueue) > 0 || len(failedEnds) > 0 || saved.InstanceID != "" || len(saved.PendingSpends) > 0 {
+			if stateChanged, _ := reconcilePostTeardownBilling(endedQueue, failedEnds, nil); stateChanged && !endedSaved && loadErr == nil {
+				e.mu.RLock()
+				stCopy := e.cloneStateLocked()
+				e.mu.RUnlock()
+				if serr := e.saveState(&stCopy); serr != nil && spendErr == nil {
+					spendErr = fmt.Errorf("saving reconciled examiner dated transfer charges: %w", serr)
 				}
+			}
+		}
+		for _, er := range endedQueue {
+			var rerr error
+			switch {
+			case er.missingSaved:
+				rerr = e.recordMissingSaved(saved, er.why)
+			case er.missingInst:
+				rerr = e.recordMissingInstance(er.inst, er.why)
+			default:
+				if er.matchesSaved {
+					mergeSavedTransferIntoInstance(saved, &er.inst, now)
+				}
+				rerr = e.recordEnded(er.inst, er.fallbackStart, er.fallbackPrice, er.roundID, er.why)
+			}
+			if rerr != nil && spendErr == nil {
+				spendErr = rerr
+			}
+			if er.matchesSaved {
 				e.clearState()
 				saved, wasReady, wasUpstream = examinerState{}, false, ""
-				endedSaved = true
 			}
 		}
 		e.setUnresolved(failedEnds)
@@ -3279,11 +3419,13 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 	}
 
 	// Find if our known owned instance is alive, has a pinned cert + key, and is within TTL;
-	// destroy any stopped, expired, duplicate, or orphaned owned instances. Never rent a
-	// replacement while any live owned orphan fails deletion.
+	// destroy any stopped, expired, duplicate, or orphaned owned instances FIRST (before dated
+	// billing sync) so stalled billing endpoints never delay DELETE. Never rent a replacement
+	// while any live owned orphan fails deletion.
 	var active *ExaminerInstance
 	var strayEndErr error
 	var failedEnds []ExaminerInstance
+	var endedQueue []endedRecord
 	endedSaved := false
 	endedToday := 0.0
 	dryRunTimedOut := false
@@ -3343,14 +3485,11 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 				}
 				mergeSavedTransferIntoInstance(saved, &inst, now)
 				e.say("ended examiner GPU (machine %s): exceeded --examiner-timeout (%s)", inst.ID, e.cfg.Timeout)
-				d, rerr := e.recordEndedDollars(inst, saved.Created, saved.Price, saved.RoundID, "exceeded examiner timeout")
-				endedToday += d
-				if rerr != nil && spendErr == nil {
-					spendErr = rerr
-				}
+				endedQueue = append(endedQueue, endedRecord{
+					inst: inst, fallbackStart: saved.Created, fallbackPrice: saved.Price,
+					roundID: saved.RoundID, why: "exceeded examiner timeout", matchesSaved: true,
+				})
 				endedSaved = true
-				e.clearState()
-				saved, wasReady, wasUpstream = examinerState{}, false, ""
 				continue
 			}
 		}
@@ -3397,26 +3536,18 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 			normalizeFreshExaminerTransfer(&inst, now)
 		}
 		e.say("ended stray examiner GPU (machine %s, state %s)", inst.ID, inst.State)
-		d, rerr := e.recordEndedDollars(inst, fallbackStart, fallbackPrice, rid, "stray or orphaned examiner instance")
-		endedToday += d
-		if rerr != nil && spendErr == nil {
-			spendErr = rerr
-		}
-		if matchesSaved {
-			e.clearState()
-			saved, wasReady, wasUpstream = examinerState{}, false, ""
-		}
+		endedQueue = append(endedQueue, endedRecord{
+			inst: inst, fallbackStart: fallbackStart, fallbackPrice: fallbackPrice,
+			roundID: rid, why: "stray or orphaned examiner instance", matchesSaved: matchesSaved,
+		})
 	}
 	missingSavedHeld := false
 	if !e.dryRun {
-		stillUnresolved, _, uToday, uEndErr, uSpendErr := e.confirmMissingUnresolved(ctx, prevUnresolved, insts, saved.InstanceID, "unresolved examiner orphan confirmed ended during reconciliation")
-		endedToday += uToday
+		stillUnresolved, endedMissing, uEndErr := confirmMissingUnresolvedDeletes(prevUnresolved, insts, saved.InstanceID, "unresolved examiner orphan confirmed ended during reconciliation")
 		failedEnds = append(failedEnds, stillUnresolved...)
+		endedQueue = append(endedQueue, endedMissing...)
 		if uEndErr != nil && strayEndErr == nil {
 			strayEndErr = uEndErr
-		}
-		if uSpendErr != nil && spendErr == nil {
-			spendErr = uSpendErr
 		}
 		if saved.InstanceID != "" && !endedSaved && !listedIDs[saved.InstanceID] {
 			// Never clear a healthy acknowledged contract or record terminal spend on a single
@@ -3442,13 +3573,7 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 					} else {
 						e.say("ended missing examiner GPU (machine %s): confirmed terminated", saved.InstanceID)
 					}
-					d, rerr := e.recordMissingSavedDollars(saved, why)
-					endedToday += d
-					if rerr != nil && spendErr == nil {
-						spendErr = rerr
-					}
-					e.clearState()
-					saved, wasReady, wasUpstream = examinerState{}, false, ""
+					endedQueue = append(endedQueue, endedRecord{why: why, missingSaved: true, matchesSaved: true})
 					endedSaved = true
 				}
 			} else {
@@ -3463,6 +3588,102 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 					_ = e.persistState(&saved)
 				}
 				e.say("examiner GPU %s omitted from provider listing; keeping reservation until it reappears or terminates", saved.InstanceID)
+			}
+		}
+	}
+
+	// Reconcile dated billing AFTER all Case 2 teardowns have completed.
+	var chargesSyncedAt time.Time
+	var chargesSyncErr error
+	hasExaminerBillingTarget := len(endedQueue) > 0 || len(failedEnds) > 0 || active != nil || saved.InstanceID != "" || len(saved.Unresolved) > 0 || len(saved.PendingSpends) > 0
+	if hasExaminerBillingTarget {
+		stateChanged, serr := reconcilePostTeardownBilling(endedQueue, failedEnds, active)
+		chargesSyncErr = serr
+		if chargesSyncErr == nil {
+			chargesSyncedAt = now
+		}
+		if stateChanged && !e.dryRun && !endedSaved && loadErr == nil {
+			e.mu.RLock()
+			stCopy := e.cloneStateLocked()
+			e.mu.RUnlock()
+			if serr := e.saveState(&stCopy); serr != nil && spendErr == nil {
+				spendErr = fmt.Errorf("saving reconciled examiner dated transfer charges: %w", serr)
+			}
+		}
+	} else {
+		chargesSyncedAt = now
+	}
+	type endedTransferTrack struct {
+		inst      ExaminerInstance
+		fixed     float64
+		fixedEst  bool
+		start     time.Time
+		baseToday float64
+	}
+	var endedTracks []endedTransferTrack
+	if !e.dryRun {
+		for _, er := range endedQueue {
+			var d float64
+			var rerr error
+			var trk endedTransferTrack
+			switch {
+			case er.missingSaved:
+				d, rerr = e.recordMissingSavedDollars(saved, er.why)
+				if saved.InstanceID != "" {
+					stStart := saved.Created
+					if stStart.IsZero() {
+						stStart = now
+					}
+					fixed := nonNegMax(saved.TransferDollars, 0)
+					est := saved.TransferEstimated || fixed > 0
+					ts := saved.transferState()
+					instCopy := savedOrphanInstance(saved, nil)
+					trk = endedTransferTrack{
+						inst: instCopy, fixed: fixed, fixedEst: est, start: stStart,
+						baseToday: ts.dollarsBetween(fixed, est, stStart, startOfDay(now), now, true),
+					}
+				}
+			case er.missingInst:
+				d, rerr = e.recordMissingInstanceDollars(er.inst, er.why)
+				stStart := er.inst.Created
+				if stStart.IsZero() {
+					stStart = now
+				}
+				fixed := nonNegMax(er.inst.TransferDollars, 0)
+				est := er.inst.TransferEstimated || fixed > 0
+				trk = endedTransferTrack{
+					inst: er.inst, fixed: fixed, fixedEst: est, start: stStart,
+					baseToday: er.inst.transferState().dollarsBetween(fixed, est, stStart, startOfDay(now), now, true),
+				}
+			default:
+				if er.matchesSaved {
+					mergeSavedTransferIntoInstance(saved, &er.inst, now)
+				}
+				d, rerr = e.recordEndedDollars(er.inst, er.fallbackStart, er.fallbackPrice, er.roundID, er.why)
+				stStart := er.inst.Created
+				if stStart.IsZero() {
+					stStart = er.fallbackStart
+				}
+				if stStart.IsZero() {
+					stStart = now
+				}
+				fixed := nonNegMax(er.inst.TransferDollars, 0)
+				est := er.inst.TransferEstimated || fixed > 0
+				trk = endedTransferTrack{
+					inst: er.inst, fixed: fixed, fixedEst: est, start: stStart,
+					baseToday: er.inst.transferState().dollarsBetween(fixed, est, stStart, startOfDay(now), now, true),
+				}
+			}
+			if trk.inst.ID != "" {
+				endedTracks = append(endedTracks, trk)
+			}
+			endedToday += d
+			if rerr != nil && spendErr == nil {
+				spendErr = rerr
+			}
+			if er.matchesSaved {
+				e.clearState()
+				saved, wasReady, wasUpstream = examinerState{}, false, ""
 			}
 		}
 		e.setUnresolved(failedEnds)
@@ -3558,19 +3779,43 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 			return freshSpent, nil
 		}
 		if chargesSyncedAt.IsZero() || at.Sub(chargesSyncedAt) >= billingStaleAfter || !startOfDay(at).Equal(startOfDay(chargesSyncedAt)) {
-			chargesSyncedAt = at
-			if e.syncDatedCharges(ctx, &saved, insts, at) && !e.dryRun && loadErr == nil {
-				e.mu.RLock()
-				stCopy := e.cloneStateLocked()
-				e.mu.RUnlock()
-				_ = e.saveState(&stCopy)
+			retryInsts := make([]ExaminerInstance, len(endedTracks))
+			for i := range endedTracks {
+				retryInsts[i] = endedTracks[i].inst
+			}
+			sc, serr := e.syncDatedCharges(ctx, &saved, retryInsts, at)
+			chargesSyncErr = serr
+			for i := range endedTracks {
+				endedTracks[i].inst = retryInsts[i]
+			}
+			if serr == nil {
+				chargesSyncedAt = at
+				if sc && !e.dryRun && loadErr == nil {
+					e.mu.RLock()
+					stCopy := e.cloneStateLocked()
+					e.mu.RUnlock()
+					_ = e.saveState(&stCopy)
+				}
 			}
 		}
 		e.mu.RLock()
 		curSt := e.cloneStateLocked()
 		e.mu.RUnlock()
 		_, _, postAccrued := snapshotFromState(curSt, e.home, at, e.cfg.Timeout, e.cfg.MaxPrice)
-		return max(0, budget.SpentToday-preAccrued) + endedToday + postAccrued, nil
+		extraEnded := 0.0
+		for _, trk := range endedTracks {
+			curTransfer := trk.inst.transferState().dollarsBetween(trk.fixed, trk.fixedEst, trk.start, startOfDay(at), at, true)
+			if curTransfer > trk.baseToday+1e-9 {
+				extraEnded += curTransfer - trk.baseToday
+			}
+		}
+		tot := max(0, budget.SpentToday-preAccrued) + endedToday + extraEnded + postAccrued
+		if budget.DailyBudget > 0 && tot < budget.DailyBudget && chargesSyncErr != nil && (chargesSyncedAt.IsZero() || at.Sub(chargesSyncedAt) >= billingStaleAfter || !startOfDay(at).Equal(startOfDay(chargesSyncedAt))) {
+			if curSt.InstanceID != "" || len(curSt.Unresolved) > 0 || len(curSt.PendingSpends) > 0 || len(endedQueue) > 0 {
+				return 0, &billingCoverageError{Market: "vast", Err: chargesSyncErr}
+			}
+		}
+		return tot, nil
 	}
 	spentToday, err := currentSpentToday(now)
 	if err != nil {

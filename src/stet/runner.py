@@ -135,7 +135,7 @@ def pick_cpus(n: int) -> list[int]:
     return sorted(cpus + spare[: n - len(cpus)])  # fewer physical cores than n: hyperthreads make up the number
 
 
-_gpu_total: dict[tuple[int, str, str, str], int] | list[int] = {}
+_gpu_total: dict[tuple[int, str | None, str | None, str | None, str | None], int] | list[int] = {}
 
 
 def gpu_total_bytes(index: int = 0) -> int:
@@ -146,9 +146,10 @@ def gpu_total_bytes(index: int = 0) -> int:
     else:
         key = (
             int(index),
-            str(os.environ.get("CUDA_VISIBLE_DEVICES") or ""),
-            str(os.environ.get("HIP_VISIBLE_DEVICES") or ""),
-            str(os.environ.get("CUDA_DEVICE_ORDER") or ""),
+            os.environ.get("CUDA_VISIBLE_DEVICES"),
+            os.environ.get("HIP_VISIBLE_DEVICES"),
+            os.environ.get("ROCR_VISIBLE_DEVICES"),
+            os.environ.get("CUDA_DEVICE_ORDER"),
         )
         if key in _gpu_total:
             return _gpu_total[key]
@@ -214,33 +215,124 @@ def one_gpu(environ=None, index: int = 0) -> dict[str, str]:
     """The environment that shows a curator one GPU: the one this machine grades on.
 
     Every curator is promised the same machine, and that machine has one GPU. A volunteer
-    with two cards would otherwise hand a curator both. When CUDA_VISIBLE_DEVICES or
-    HIP_VISIBLE_DEVICES is set, the `index`-th listed device is selected so logical device
-    `cuda:<index>` maps to the same physical GPU; with nothing set, device `index` is selected.
+    with two cards would otherwise hand a curator both. Honors CUDA_VISIBLE_DEVICES,
+    HIP_VISIBLE_DEVICES, and ROCR_VISIBLE_DEVICES (including nested ROCR -> HIP selection on
+    ROCm) so logical device `cuda:<index>` maps to the same physical GPU; with nothing set,
+    device `index` is selected.
     """
     environ = os.environ if environ is None else environ
     if index < 0:
         raise HarnessError(f"invalid GPU index {index}")
+
+    def _parse(name: str) -> tuple[bool, str, list[str]]:
+        raw = environ.get(name)
+        if raw is None:
+            return False, "", []
+        val = str(raw).strip()
+        return True, val, [p.strip() for p in val.split(",") if p.strip()]
+
     out: dict[str, str] = {}
     has_nonempty = False
     empty_names: list[str] = []
-    for name in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"):
-        raw = environ.get(name)
-        if raw is None:
-            continue
-        value = str(raw).strip()
-        parts = [p.strip() for p in value.split(",") if p.strip()]
-        if not parts:
-            empty_names.append(name)
-            out[name] = ""
-            continue
-        if index >= len(parts):
-            raise HarnessError(
-                f"selected GPU index {index} is out of range for {name}={value!r} "
-                f"({len(parts)} visible device{'s' if len(parts) != 1 else ''})"
-            )
-        out[name] = parts[index]
-        has_nonempty = True
+
+    cuda_set, cuda_val, cuda_parts = _parse("CUDA_VISIBLE_DEVICES")
+    if cuda_set:
+        if not cuda_parts:
+            empty_names.append("CUDA_VISIBLE_DEVICES")
+            out["CUDA_VISIBLE_DEVICES"] = ""
+        else:
+            if index >= len(cuda_parts):
+                raise HarnessError(
+                    f"selected GPU index {index} is out of range for CUDA_VISIBLE_DEVICES={cuda_val!r} "
+                    f"({len(cuda_parts)} visible device{'s' if len(cuda_parts) != 1 else ''})"
+                )
+            out["CUDA_VISIBLE_DEVICES"] = cuda_parts[index]
+            has_nonempty = True
+
+    rocr_set, rocr_val, rocr_parts = _parse("ROCR_VISIBLE_DEVICES")
+    hip_set, hip_val, hip_parts = _parse("HIP_VISIBLE_DEVICES")
+    rocm_empty = (rocr_set and not rocr_parts) or (hip_set and not hip_parts)
+    if rocr_set and not rocr_parts:
+        empty_names.append("ROCR_VISIBLE_DEVICES")
+        out["ROCR_VISIBLE_DEVICES"] = ""
+    if hip_set and not hip_parts:
+        empty_names.append("HIP_VISIBLE_DEVICES")
+        out["HIP_VISIBLE_DEVICES"] = ""
+    if not rocm_empty:
+        if rocr_parts and hip_parts:
+            # On ROCm, ROCR_VISIBLE_DEVICES filters physical GPUs first and HIP_VISIBLE_DEVICES indexes
+            # into the ROCr-visible list. Resolve numeric HIP tokens straight into a single ROCR card.
+            if index >= len(hip_parts):
+                raise HarnessError(
+                    f"selected GPU index {index} is out of range for HIP_VISIBLE_DEVICES={hip_val!r} "
+                    f"({len(hip_parts)} visible device{'s' if len(hip_parts) != 1 else ''})"
+                )
+            hip_tok = hip_parts[index]
+            if hip_tok.isdigit():
+                h_idx = int(hip_tok)
+                if h_idx >= len(rocr_parts):
+                    raise HarnessError(
+                        f"selected HIP device {hip_tok!r} is out of range for ROCR_VISIBLE_DEVICES={rocr_val!r} "
+                        f"({len(rocr_parts)} visible device{'s' if len(rocr_parts) != 1 else ''})"
+                    )
+                out["ROCR_VISIBLE_DEVICES"] = rocr_parts[h_idx]
+            else:
+                out["ROCR_VISIBLE_DEVICES"] = rocr_val
+                out["HIP_VISIBLE_DEVICES"] = hip_tok
+            has_nonempty = True
+        elif rocr_parts:
+            if not hip_set and cuda_parts:
+                # On ROCm without HIP_VISIBLE_DEVICES, HIP falls back to CUDA_VISIBLE_DEVICES to
+                # index into the ROCr-visible list. Resolve numeric CUDA tokens into a single ROCr
+                # card and set HIP_VISIBLE_DEVICES=0 so ROCm HIP does not re-index with CUDA_VISIBLE_DEVICES.
+                cuda_tok = cuda_parts[index]
+                if cuda_tok.isdigit():
+                    c_idx = int(cuda_tok)
+                    if c_idx < len(rocr_parts):
+                        out["ROCR_VISIBLE_DEVICES"] = rocr_parts[c_idx]
+                        out["HIP_VISIBLE_DEVICES"] = "0"
+                    else:
+                        if index >= len(rocr_parts):
+                            raise HarnessError(
+                                f"selected GPU index {index} is out of range for ROCR_VISIBLE_DEVICES={rocr_val!r} "
+                                f"({len(rocr_parts)} visible device{'s' if len(rocr_parts) != 1 else ''})"
+                            )
+                        out["ROCR_VISIBLE_DEVICES"] = rocr_parts[index]
+                        out["HIP_VISIBLE_DEVICES"] = "0"
+                else:
+                    if index >= len(rocr_parts):
+                        raise HarnessError(
+                            f"selected GPU index {index} is out of range for ROCR_VISIBLE_DEVICES={rocr_val!r} "
+                            f"({len(rocr_parts)} visible device{'s' if len(rocr_parts) != 1 else ''})"
+                        )
+                    out["ROCR_VISIBLE_DEVICES"] = rocr_parts[index]
+                    out["HIP_VISIBLE_DEVICES"] = "0"
+            else:
+                if index >= len(rocr_parts):
+                    raise HarnessError(
+                        f"selected GPU index {index} is out of range for ROCR_VISIBLE_DEVICES={rocr_val!r} "
+                        f"({len(rocr_parts)} visible device{'s' if len(rocr_parts) != 1 else ''})"
+                    )
+                out["ROCR_VISIBLE_DEVICES"] = rocr_parts[index]
+            has_nonempty = True
+        elif hip_parts:
+            if index >= len(hip_parts):
+                raise HarnessError(
+                    f"selected GPU index {index} is out of range for HIP_VISIBLE_DEVICES={hip_val!r} "
+                    f"({len(hip_parts)} visible device{'s' if len(hip_parts) != 1 else ''})"
+                )
+            out["HIP_VISIBLE_DEVICES"] = hip_parts[index]
+            has_nonempty = True
+        # When both a single resolved ROCR card and a non-empty CUDA_VISIBLE_DEVICES are emitted
+        # (without HIP_VISIBLE_DEVICES), pin HIP_VISIBLE_DEVICES=0 so ROCm HIP selects the single
+        # ROCr-exposed card instead of falling back to CUDA_VISIBLE_DEVICES.
+        if (
+            out.get("ROCR_VISIBLE_DEVICES")
+            and out.get("CUDA_VISIBLE_DEVICES")
+            and "HIP_VISIBLE_DEVICES" not in out
+        ):
+            out["HIP_VISIBLE_DEVICES"] = "0"
+
     if not has_nonempty:
         if empty_names:
             if index > 0:
@@ -847,7 +939,7 @@ def run_editor(
     elif gpu is not None:
         env.update(one_gpu(index=gpu))
     else:
-        env.update({k: os.environ[k] for k in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES") if k in os.environ})
+        env.update({k: os.environ[k] for k in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES") if k in os.environ})
 
     cg = None
     scratch_in_memory = False  # true only where the sandbox mounts /scratch as a tmpfs

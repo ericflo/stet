@@ -92,14 +92,31 @@ type Fleet struct {
 	// provider billing endpoints (e.g. Vast /api/v0/charges) so both active and recently retired
 	// owned contracts reflect delayed bandwidth billing without rewriting spent.jsonl.
 	datedCharges map[string]map[string]map[string]dayTransferCharge
-	// chargesAttemptAt records the last dated-billing sync timestamp per market so slow offer
-	// searches refresh stale billing data before authorizing a paid create without hammering
-	// provider billing endpoints on back-to-back offers within the same look.
-	chargesAttemptAt map[string]time.Time
+	// chargesSyncedAt records the last SUCCESSFUL dated-billing coverage timestamp per market
+	// (distinct from failed attempts) so failed reads are retried before paid creates and slow
+	// offer searches refresh stale billing data without hammering healthy endpoints.
+	chargesSyncedAt map[string]time.Time
+	chargesErr      map[string]error
 	// sayMu serializes writes to f.out and concurrent appends/transitions on f.cur.Said from
 	// background examiner probe/proxy goroutines.
 	sayMu sync.Mutex
 }
+
+// billingCoverageError reports that today's provider billing charges could not be confirmed for
+// a market with owned active or recent contracts, so a paid create under --daily-budget must defer.
+type billingCoverageError struct {
+	Market string
+	Err    error
+}
+
+func (e *billingCoverageError) Error() string {
+	if e.Err != nil {
+		return fmt.Sprintf("%s billing charges for today are unavailable (%v)", marketTitle(e.Market), e.Err)
+	}
+	return fmt.Sprintf("%s billing charges for today are unavailable", marketTitle(e.Market))
+}
+
+func (e *billingCoverageError) Unwrap() error { return e.Err }
 
 // billingStaleAfter is the maximum age of a dated-billing snapshot before a paid create
 // re-queries provider billing (e.g. after a slow offer search) when --daily-budget is set.
@@ -463,6 +480,98 @@ func (s transferState) chargesSumByDir() (down, up float64) {
 	return down, up
 }
 
+// promoteLegacyDatedCharges marks pre-upgrade transfer_charges entries that correspond to an
+// already-authoritative s.Dated[dayKey] entry as Dated=true (splitting partial entries when
+// needed) so upgrading a ledger written before transferCharge.Dated existed can never treat an
+// already-invoiced day's charge as an undated cumulative counter and move it onto another day.
+func (s *transferState) promoteLegacyDatedCharges() bool {
+	if len(s.Dated) == 0 || len(s.Charges) == 0 {
+		return false
+	}
+	keys := make([]string, 0, len(s.Dated))
+	for k := range s.Dated {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	changed := false
+	promoteDir := func(day time.Time, dir string, target float64) {
+		if !validRate(target) {
+			return
+		}
+		alreadyDated := 0.0
+		for _, tc := range s.Charges {
+			if tc.Dated && tc.Dir == dir && validRate(tc.Amount) && !tc.At.IsZero() && startOfDay(tc.At).Equal(day) {
+				alreadyDated += tc.Amount
+			}
+		}
+		need := max(0, target-alreadyDated)
+		if need <= 1e-9 {
+			return
+		}
+		promotePass := func(matchDir string) {
+			if need <= 1e-9 {
+				return
+			}
+			var idxs []int
+			for i, tc := range s.Charges {
+				if tc.Dated || tc.Dir != matchDir || !validRate(tc.Amount) || tc.At.IsZero() || !startOfDay(tc.At).Equal(day) {
+					continue
+				}
+				idxs = append(idxs, i)
+			}
+			if len(idxs) > 1 {
+				sort.SliceStable(idxs, func(a, b int) bool {
+					ta, tb := s.Charges[idxs[a]].At, s.Charges[idxs[b]].At
+					ea, eb := ta.Equal(day), tb.Equal(day)
+					if ea != eb {
+						return ea
+					}
+					return ta.Before(tb)
+				})
+			}
+			var add []transferCharge
+			for _, i := range idxs {
+				if need <= 1e-9 {
+					break
+				}
+				tc := &s.Charges[i]
+				take := min(need, tc.Amount)
+				if take <= 1e-9 {
+					continue
+				}
+				if tc.Amount-take <= 1e-9 {
+					tc.Dated = true
+					tc.Dir = dir
+				} else {
+					tc.Amount -= take
+					add = append(add, transferCharge{At: tc.At, Amount: take, Dir: dir, Dated: true})
+				}
+				need -= take
+				changed = true
+			}
+			for _, tc := range add {
+				s.appendDatedCharge(tc.At, tc.Amount, tc.Dir)
+			}
+		}
+		promotePass(dir)
+		promotePass("")
+	}
+	for _, dayKey := range keys {
+		d := s.Dated[dayKey]
+		if !validRate(d.Down) && !validRate(d.Up) {
+			continue
+		}
+		day, err := time.Parse("2006-01-02", dayKey)
+		if err != nil {
+			continue
+		}
+		day = day.UTC()
+		promoteDir(day, "down", d.Down)
+		promoteDir(day, "up", d.Up)
+	}
+	return changed
+}
+
 // absorbUndated removes up to `need` dollars from undated (cumulative-counter) Charges whose
 // observation day is on or after `day` (causality: a counter polled on `day` or later can include
 // transfer incurred on `day`, whereas a counter polled before `day` cannot). Consumes same-day
@@ -538,15 +647,15 @@ func (s *transferState) absorbUndated(day time.Time, dir string, need float64) (
 // undated cumulative-counter charges observed on or after that day are moved onto the invoice day
 // (preserving causality and preventing cross-midnight double-counting across repeated polls).
 func (s *transferState) mergeDatedCharges(days map[string]dayTransferCharge, start, now time.Time) bool {
+	changed := s.promoteLegacyDatedCharges()
 	if len(days) == 0 {
-		return false
+		return changed
 	}
 	keys := make([]string, 0, len(days))
 	for k := range days {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	changed := false
 	for _, dayKey := range keys {
 		d := days[dayKey]
 		inDown, inUp := 0.0, 0.0
@@ -863,12 +972,26 @@ func (s *transferState) mergeState(other transferState, fixedEstimated bool, sta
 	if fixedEstimated && otherEff == 0 && len(other.Charges) == 0 && state == "starting" {
 		return changed
 	}
+	if s.promoteLegacyDatedCharges() {
+		changed = true
+	}
+	other.promoteLegacyDatedCharges()
+	prevDown, prevUp, prevTotal := s.Down, s.Up, s.Total
+	prevDownObs, prevUpObs, prevTotalObs := s.DownObserved, s.UpObserved, s.TotalObserved
 	prevChargesSum := s.chargesSum()
 	prevDownOnly := s.DownObserved && !s.UpObserved && !s.TotalObserved
 	prevUpOnly := s.UpObserved && !s.DownObserved && !s.TotalObserved
 	otherSum := other.chargesSum()
 	otherDownOnly := other.DownObserved && !other.UpObserved && !other.TotalObserved
 	otherUpOnly := other.UpObserved && !other.DownObserved && !other.TotalObserved
+	var otherUndated []transferCharge
+	otherUndatedSum := 0.0
+	for _, tc := range other.Charges {
+		if !tc.Dated && validRate(tc.Amount) && tc.Amount > 1e-9 {
+			otherUndated = append(otherUndated, tc)
+			otherUndatedSum += tc.Amount
+		}
+	}
 	if !s.HasObserved {
 		s.HasObserved = true
 		changed = true
@@ -915,17 +1038,64 @@ func (s *transferState) mergeState(other transferState, fixedEstimated bool, sta
 	covered := max(prevEff, prevChargesSum)
 	prevDated := cloneDatedTransfer(s.Dated)
 	replacedCharges := false
+	mergedOtherDated := false
+	mergeOtherDatedClean := func() {
+		if len(other.Dated) == 0 {
+			return
+		}
+		mergedOtherDated = true
+		// Temporarily restore pre-merge scalar counters so mergeDatedCharges accounts for
+		// other.Dated against s's prior state without double-adding already-merged other.Down/Up
+		// (even under clock skew where a dated day precedes start).
+		curDown, curUp, curTotal, curObs := s.Down, s.Up, s.Total, s.Observed
+		curDownObs, curUpObs, curTotalObs := s.DownObserved, s.UpObserved, s.TotalObserved
+		s.Down, s.Up, s.Total, s.Observed = prevDown, prevUp, prevTotal, prevEff
+		s.DownObserved, s.UpObserved, s.TotalObserved = prevDownObs, prevUpObs, prevTotalObs
+		if s.mergeDatedCharges(other.Dated, start, now) {
+			changed = true
+		}
+		if curDownObs {
+			s.DownObserved = true
+		}
+		if curUpObs {
+			s.UpObserved = true
+		}
+		if curTotalObs {
+			s.TotalObserved = true
+		}
+		if curDown > s.Down {
+			s.Down = curDown
+		}
+		if curUp > s.Up {
+			s.Up = curUp
+		}
+		if curTotal > s.Total {
+			s.Total = curTotal
+		}
+		if curObs > s.Observed {
+			s.Observed = curObs
+		}
+		if eff := max(s.effectiveObserved(), s.chargesSum()); eff > s.Observed {
+			s.Observed = eff
+		}
+	}
 	switch {
 	case disjointDir && len(other.Charges) > 0 && prevChargesSum+otherSum <= newEff+1e-9:
-		s.Charges = combineTransferCharges(s.Charges, other.Charges)
+		mergeOtherDatedClean()
+		if len(otherUndated) > 0 {
+			s.Charges = combineTransferCharges(s.Charges, otherUndated)
+			changed = true
+		}
 		covered = max(max(prevEff, otherEff), min(newEff, prevChargesSum+otherSum+prevLegacy+otherLegacy))
-		changed = true
 	case len(s.Charges) > 0 && len(other.Charges) > 0 && otherSum > 0 &&
 		(otherEff <= prevLegacy+1e-9 || prevEff <= otherLegacy+1e-9) &&
 		prevChargesSum+otherSum <= newEff+1e-9:
-		s.Charges = combineTransferCharges(s.Charges, other.Charges)
+		mergeOtherDatedClean()
+		if len(otherUndated) > 0 && s.chargesSum()+otherUndatedSum <= newEff+1e-9 {
+			s.Charges = combineTransferCharges(s.Charges, otherUndated)
+			changed = true
+		}
 		covered = max(max(prevEff, otherEff), s.chargesSum())
-		changed = true
 	case (otherSum > prevChargesSum+1e-9 && otherEff >= prevEff-1e-9) ||
 		(len(s.Charges) == 0 && len(other.Charges) > 0 && otherEff >= prevEff-1e-9):
 		s.Charges = cloneTransferCharges(other.Charges)
@@ -944,7 +1114,7 @@ func (s *transferState) mergeState(other transferState, fixedEstimated bool, sta
 		if s.mergeDatedCharges(prevDated, start, now) {
 			changed = true
 		}
-	} else if len(other.Dated) > 0 {
+	} else if !mergedOtherDated && len(other.Dated) > 0 {
 		if s.mergeDatedCharges(other.Dated, start, now) {
 			changed = true
 		}
@@ -2222,12 +2392,66 @@ func (f *Fleet) noteWith(ctx context.Context, l *ledger, rentals []Rental, answe
 	return rentals, f.writeLedger(l)
 }
 
+// examinerStateForBudget returns the current active examiner state from the in-process Examiner
+// when attached, or from examiner.json on disk for separate CLI processes (e.g. `stet-cloud up`).
+func (f *Fleet) examinerStateForBudget() (*examinerState, error) {
+	if f.examiner != nil {
+		return f.examiner.StateSnapshot()
+	}
+	return readExaminerStateErr(f.o.Home)
+}
+
+// hasOwnedBillingContract reports whether this fleet owns any active or recently active contract
+// (worker pod, retired spend row within [todayStart-24h, now], or active/unresolved/pending
+// examiner contract) on `market` that could incur unbilled dated charges today.
+func (f *Fleet) hasOwnedBillingContract(l *ledger, spentSum *spentSummary, exSt *examinerState, market string, now time.Time) bool {
+	if market == "" {
+		return false
+	}
+	if l != nil {
+		for _, r := range l.Pods {
+			if r != nil && r.ID != "" && r.market() == market {
+				return true
+			}
+		}
+	}
+	recentCutoff := startOfDay(now).AddDate(0, 0, -1)
+	if spentSum != nil {
+		for _, r := range spentSum.records {
+			if r.ID == "" || r.market() != market {
+				continue
+			}
+			if r.End.IsZero() || !r.End.Before(recentCutoff) || (!r.Start.IsZero() && !r.Start.Before(recentCutoff)) {
+				return true
+			}
+		}
+	}
+	if market == "vast" && exSt != nil {
+		if exSt.InstanceID != "" {
+			return true
+		}
+		for _, u := range exSt.Unresolved {
+			if u.ID != "" {
+				return true
+			}
+		}
+		for _, p := range exSt.PendingSpends {
+			if p.ID != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // syncDatedCharges polls provider billing endpoints (e.g. Vast.ai GET /api/v0/charges) for
 // answered markets and reconciles dated bandwidth charges exclusively onto owned contracts
-// (tracked in l.Pods or durably retired in spent.jsonl). Observed dated charges for owned
-// contracts are persisted on l.DatedCharges in fleet.json (as well as cached on f.datedCharges)
-// so restarts preserve late adjustments through billing outages. Unrelated contracts on shared
-// provider accounts are strictly ignored. Reports whether l was mutated.
+// (tracked in l.Pods, durably retired in spent.jsonl, or active/unresolved/pending in
+// examiner.json / f.examiner). Observed dated charges for owned contracts are persisted on
+// l.DatedCharges in fleet.json (as well as cached on f.datedCharges) so restarts and separate
+// CLI processes preserve them through billing outages. Tracks successful coverage per market in
+// f.chargesSyncedAt separately from failed attempts. Unrelated contracts on shared provider
+// accounts are strictly ignored. Reports whether l was mutated.
 func (f *Fleet) syncDatedCharges(ctx context.Context, l *ledger, answered map[string]bool, now time.Time) bool {
 	if l == nil {
 		return false
@@ -2236,6 +2460,7 @@ func (f *Fleet) syncDatedCharges(ctx context.Context, l *ledger, answered map[st
 	minLookback := todayStart.AddDate(0, 0, -7)
 	recentCutoff := todayStart.AddDate(0, 0, -1)
 	spentSum, _ := f.readSpentSummary()
+	exSt, _ := f.examinerStateForBudget()
 
 	changed := false
 	// First sync any previously persisted l.DatedCharges into f.datedCharges (and vice-versa for
@@ -2260,6 +2485,15 @@ func (f *Fleet) syncDatedCharges(ctx context.Context, l *ledger, answered map[st
 			if r.ID != "" {
 				addOwned(r.market(), r.ID)
 			}
+		}
+	}
+	if exSt != nil {
+		addOwned("vast", exSt.InstanceID)
+		for _, u := range exSt.Unresolved {
+			addOwned("vast", u.ID)
+		}
+		for _, p := range exSt.PendingSpends {
+			addOwned("vast", p.ID)
 		}
 	}
 	mergeDayMap := func(dst map[string]dayTransferCharge, src map[string]dayTransferCharge) bool {
@@ -2361,11 +2595,16 @@ func (f *Fleet) syncDatedCharges(ctx context.Context, l *ledger, answered map[st
 			continue
 		}
 		from := todayStart
-		for _, r := range l.Pods {
-			if r != nil && r.market() == m.Name() && !r.Start.IsZero() {
-				if sd := startOfDay(r.Start); sd.Before(from) {
+		considerFrom := func(t time.Time) {
+			if !t.IsZero() {
+				if sd := startOfDay(t); sd.Before(from) {
 					from = sd
 				}
+			}
+		}
+		for _, r := range l.Pods {
+			if r != nil && r.market() == m.Name() {
+				considerFrom(r.Start)
 			}
 		}
 		if spentSum != nil {
@@ -2374,22 +2613,43 @@ func (f *Fleet) syncDatedCharges(ctx context.Context, l *ledger, answered map[st
 					continue
 				}
 				if (!r.End.IsZero() && !r.End.Before(recentCutoff)) || !r.Start.Before(recentCutoff) {
-					if sd := startOfDay(r.Start); sd.Before(from) {
-						from = sd
-					}
+					considerFrom(r.Start)
+				}
+			}
+		}
+		if m.Name() == "vast" && exSt != nil {
+			if exSt.InstanceID != "" {
+				considerFrom(exSt.Created)
+			}
+			for _, u := range exSt.Unresolved {
+				if u.ID != "" {
+					considerFrom(u.Created)
+				}
+			}
+			for _, p := range exSt.PendingSpends {
+				if p.ID != "" {
+					considerFrom(p.Start)
 				}
 			}
 		}
 		if from.Before(minLookback) {
 			from = minLookback
 		}
-		if f.chargesAttemptAt == nil {
-			f.chargesAttemptAt = map[string]time.Time{}
-		}
-		f.chargesAttemptAt[m.Name()] = now
-		byContract, _ := tcLookup.TransferCharges(ctx, from, now)
+		byContract, err := tcLookup.TransferCharges(ctx, from, now)
 		for cid, days := range byContract {
 			recordOwnedDated(m.Name(), cid, days)
+		}
+		if err == nil {
+			if f.chargesSyncedAt == nil {
+				f.chargesSyncedAt = map[string]time.Time{}
+			}
+			f.chargesSyncedAt[m.Name()] = now
+			delete(f.chargesErr, m.Name())
+		} else {
+			if f.chargesErr == nil {
+				f.chargesErr = map[string]error{}
+			}
+			f.chargesErr[m.Name()] = err
 		}
 	}
 
@@ -2446,31 +2706,48 @@ func (f *Fleet) mergedDatedFor(l *ledger, market, id string) map[string]dayTrans
 	return out
 }
 
-// refreshStaleDatedCharges re-queries provider billing before a paid create whenever the last
-// billing attempt is older than billingStaleAfter (e.g. after a slow offer search) or crossed a
-// UTC day boundary, persisting any newly observed charges to fleet.json. Checks every billing-capable
-// market regardless of whether its Rentals listing answered, so multi-market fleets do not bypass
-// dated charges on one market before renting on another.
-func (f *Fleet) refreshStaleDatedCharges(ctx context.Context, l *ledger, _ map[string]bool, now time.Time) {
+// refreshStaleDatedCharges re-queries provider billing before a paid create whenever a billing-
+// capable market has not had a SUCCESSFUL read within billingStaleAfter (e.g. after a failed
+// initial read or a slow offer search) or crossed a UTC day boundary, persisting any newly
+// observed charges to fleet.json. When --daily-budget is set and today's billing coverage still
+// fails for a market with an owned active or recent contract, returns *billingCoverageError so
+// the caller defers the paid create rather than renting blind.
+func (f *Fleet) refreshStaleDatedCharges(ctx context.Context, l *ledger, _ map[string]bool, now time.Time) error {
 	if l == nil || len(f.markets) == 0 {
-		return
+		return nil
 	}
 	stale := map[string]bool{}
 	for _, m := range f.markets {
 		if _, ok := m.(transferChargesLookup); !ok {
 			continue
 		}
-		last := f.chargesAttemptAt[m.Name()]
-		if last.IsZero() || now.Sub(last) >= billingStaleAfter || !startOfDay(now).Equal(startOfDay(last)) {
+		synced := f.chargesSyncedAt[m.Name()]
+		if synced.IsZero() || now.Sub(synced) >= billingStaleAfter || !startOfDay(now).Equal(startOfDay(synced)) {
 			stale[m.Name()] = true
 		}
 	}
-	if len(stale) == 0 {
-		return
+	if len(stale) > 0 {
+		if f.syncDatedCharges(ctx, l, stale, now) && !f.o.DryRun {
+			_ = f.writeLedger(l)
+		}
 	}
-	if f.syncDatedCharges(ctx, l, stale, now) && !f.o.DryRun {
-		_ = f.writeLedger(l)
+	if f.o.DailyBudget <= 0 {
+		return nil
 	}
+	spentSum, _ := f.readSpentSummary()
+	exSt, _ := f.examinerStateForBudget()
+	for _, m := range f.markets {
+		if _, ok := m.(transferChargesLookup); !ok {
+			continue
+		}
+		synced := f.chargesSyncedAt[m.Name()]
+		if synced.IsZero() || now.Sub(synced) >= billingStaleAfter || !startOfDay(now).Equal(startOfDay(synced)) {
+			if f.hasOwnedBillingContract(l, spentSum, exSt, m.Name(), now) {
+				return &billingCoverageError{Market: m.Name(), Err: f.chargesErr[m.Name()]}
+			}
+		}
+	}
+	return nil
 }
 
 type spentSummary struct {
@@ -2943,11 +3220,18 @@ func (v *View) removeLiveRental(market, id string) {
 }
 
 func (f *Fleet) examinerSnapshot() (live int, hourly float64, accrued float64, err error) {
+	return f.examinerSnapshotFor(nil)
+}
+
+func (f *Fleet) examinerSnapshotFor(l *ledger) (live int, hourly float64, accrued float64, err error) {
 	now := f.now()
-	if f.examiner != nil {
-		return f.examiner.ActiveSnapshot(now)
+	datedFor := func(id string) map[string]dayTransferCharge {
+		return f.mergedDatedFor(l, "vast", id)
 	}
-	return activeExaminerFromDisk(f.o.Home, now, f.o.Examiner.Timeout, f.o.Examiner.MaxPrice)
+	if f.examiner != nil {
+		return f.examiner.ActiveSnapshotWithDated(now, datedFor)
+	}
+	return activeExaminerFromDiskWithDated(f.o.Home, now, f.o.Examiner.Timeout, f.o.Examiner.MaxPrice, datedFor)
 }
 
 // seeStart notes how long a machine took to first ask for work, if it was seen before it had.
@@ -3399,7 +3683,7 @@ func (f *Fleet) lookWith(ctx context.Context, syncBilling bool) (*View, error) {
 	if v.Today, err = f.spentFor(l, startOfDay(f.now()), v.UnconfirmedKeys); err != nil {
 		return &View{Work: work, Ledger: l}, err
 	}
-	exLive, exHourly, exAccrued, err := f.examinerSnapshot()
+	exLive, exHourly, exAccrued, err := f.examinerSnapshotFor(l)
 	if err != nil {
 		return &View{Work: work, Ledger: l}, err
 	}
@@ -3876,6 +4160,11 @@ func (f *Fleet) launchSomeRentals(ctx context.Context, v *View, n int, long, cur
 		if f.o.DailyBudget > 0 {
 			today, err := f.currentSpentToday(ctx, v)
 			if err != nil {
+				var bcErr *billingCoverageError
+				if errors.As(err, &bcErr) {
+					f.say("not renting another machine: %s; deferring purchase under --daily-budget $%.2f", bcErr.Error(), f.o.DailyBudget)
+					break
+				}
 				return rented, err
 			}
 			if today >= f.o.DailyBudget {
@@ -4016,12 +4305,12 @@ func (f *Fleet) currentSpentToday(ctx context.Context, v *View) (float64, error)
 		return 0, errors.New("fleet ledger unavailable")
 	}
 	now := f.now()
-	f.refreshStaleDatedCharges(ctx, v.Ledger, v.AnsweredMarkets, now)
+	billingErr := f.refreshStaleDatedCharges(ctx, v.Ledger, v.AnsweredMarkets, now)
 	base, err := f.spentFor(v.Ledger, startOfDay(now), v.UnconfirmedKeys)
 	if err != nil {
 		return 0, fmt.Errorf("reading daily spend: %w", err)
 	}
-	_, _, exAccrued, err := f.examinerSnapshot()
+	_, _, exAccrued, err := f.examinerSnapshotFor(v.Ledger)
 	if err != nil {
 		return 0, fmt.Errorf("reading examiner spend: %w", err)
 	}
@@ -4034,6 +4323,9 @@ func (f *Fleet) currentSpentToday(ctx context.Context, v *View) (float64, error)
 		}
 	}
 	v.Today = total
+	if f.o.DailyBudget > 0 && total < f.o.DailyBudget && billingErr != nil {
+		return total, billingErr
+	}
 	return total, nil
 }
 
@@ -4045,6 +4337,11 @@ func (f *Fleet) rent(ctx context.Context, v *View, k *Key, gpus []Offer, site st
 	if f.o.DailyBudget > 0 {
 		today, err := f.currentSpentToday(ctx, v)
 		if err != nil {
+			var bcErr *billingCoverageError
+			if errors.As(err, &bcErr) {
+				f.say("not renting another machine: %s; deferring purchase under --daily-budget $%.2f", bcErr.Error(), f.o.DailyBudget)
+				return nil, nil
+			}
 			return nil, err
 		}
 		if today >= f.o.DailyBudget {
@@ -4077,6 +4374,11 @@ func (f *Fleet) rent(ctx context.Context, v *View, k *Key, gpus []Offer, site st
 		if f.o.DailyBudget > 0 {
 			today, err := f.currentSpentToday(ctx, v)
 			if err != nil {
+				var bcErr *billingCoverageError
+				if errors.As(err, &bcErr) {
+					f.say("not renting another machine: %s; deferring purchase under --daily-budget $%.2f", bcErr.Error(), f.o.DailyBudget)
+					return nil, nil
+				}
 				return nil, err
 			}
 			if today >= f.o.DailyBudget {
@@ -4166,6 +4468,11 @@ func (f *Fleet) rent(ctx context.Context, v *View, k *Key, gpus []Offer, site st
 		if f.o.DailyBudget > 0 {
 			today, err := f.currentSpentToday(ctx, v)
 			if err != nil {
+				var bcErr *billingCoverageError
+				if errors.As(err, &bcErr) {
+					f.say("not renting another machine: %s; deferring purchase under --daily-budget $%.2f", bcErr.Error(), f.o.DailyBudget)
+					return nil, nil
+				}
 				return nil, err
 			}
 			if today >= f.o.DailyBudget {

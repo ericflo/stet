@@ -358,7 +358,9 @@ func tick(ctx context.Context, f *Fleet) (err error) {
 	start := f.now()
 	rec := f.beginLook()
 	defer func() { f.endLook(start, err) }()
-	v, err := f.look(ctx)
+	// Fetch rentals/work without stalling on provider dated-billing endpoints so automatic
+	// examiner and idle-worker teardowns execute DELETE before any /api/v0/charges query.
+	v, err := f.lookWith(ctx, false)
 	if err != nil {
 		if f.examiner != nil {
 			if v != nil && v.Work != nil {
@@ -404,22 +406,26 @@ func tick(ctx context.Context, f *Fleet) (err error) {
 			AccountingErr: rateErr,
 			CurrentSpentToday: func() (float64, error) {
 				now := f.now()
-				f.refreshStaleDatedCharges(ctx, v.Ledger, v.AnsweredMarkets, now)
+				billingErr := f.refreshStaleDatedCharges(ctx, v.Ledger, v.AnsweredMarkets, now)
 				spentBase, serr := f.spentFor(v.Ledger, startOfDay(now), v.UnconfirmedKeys)
 				if serr != nil {
 					return 0, fmt.Errorf("reading daily spend: %w", serr)
 				}
-				_, _, exAcc, aerr := f.examinerSnapshot()
+				_, _, exAcc, aerr := f.examinerSnapshotFor(v.Ledger)
 				if aerr != nil {
 					return 0, aerr
 				}
-				return spentBase + exAcc, nil
+				tot := spentBase + exAcc
+				if f.o.DailyBudget > 0 && tot < f.o.DailyBudget && billingErr != nil {
+					return 0, billingErr
+				}
+				return tot, nil
 			},
 		}
 		if exErr = f.examiner.Reconcile(ctx, v.Work, budget); exErr != nil {
 			f.say("examiner: %v", exErr)
 		}
-		exLive, exHourly, exAccrued, sErr := f.examinerSnapshot()
+		exLive, exHourly, exAccrued, sErr := f.examinerSnapshotFor(v.Ledger)
 		snapErr = sErr
 		if sErr != nil {
 			f.say("examiner: %v", sErr)
@@ -453,21 +459,56 @@ func tick(ctx context.Context, f *Fleet) (err error) {
 		}
 	}
 	pol.MaxWorkers = max(0, pol.MaxWorkers-reserved-v.extraWorkerLiveCount())
-	d := pol.decideNext(v.Work, v.Workers, v.Today, now, next)
-	for _, orph := range v.OrphanRentals {
-		if orph != nil && (orph.Terminating || ((orph.State == "stopped" || orph.State == "unknown") && !orph.Unconfirmed)) {
-			why := "stopped unpooled machine"
-			if orph.Terminating {
-				why = "outstanding termination on unpooled machine"
-			} else if orph.State == "unknown" {
-				statusWord := strings.ToLower(orph.Status)
-				if statusWord == "" {
-					statusWord = "unknown"
+	const disputeEvictWhy = "idle while a fresh machine is needed to break a dispute"
+	computeDecision := func() (Decision, []Ending, []Ending) {
+		dec := pol.decideNext(v.Work, v.Workers, v.Today, now, next)
+		for _, orph := range v.OrphanRentals {
+			if orph != nil && (orph.Terminating || ((orph.State == "stopped" || orph.State == "unknown") && !orph.Unconfirmed)) {
+				why := "stopped unpooled machine"
+				if orph.Terminating {
+					why = "outstanding termination on unpooled machine"
+				} else if orph.State == "unknown" {
+					statusWord := strings.ToLower(orph.Status)
+					if statusWord == "" {
+						statusWord = "unknown"
+					}
+					why = "unpooled machine in unrecoverable status (" + statusWord + ")"
 				}
-				why = "unpooled machine in unrecoverable status (" + statusWord + ")"
+				dec.End = append(dec.End, Ending{Rental: orph, Why: why})
 			}
-			d.End = append(d.End, Ending{Rental: orph, Why: why})
 		}
+		var nonDisp, disp []Ending
+		for _, e := range dec.End {
+			if e.Why == disputeEvictWhy {
+				disp = append(disp, e)
+			} else {
+				nonDisp = append(nonDisp, e)
+			}
+		}
+		return dec, nonDisp, disp
+	}
+	syncTickBilling := func() error {
+		bNow := f.now()
+		berr := f.refreshStaleDatedCharges(ctx, v.Ledger, v.AnsweredMarkets, bNow)
+		if spentBase, serr := f.spentFor(v.Ledger, startOfDay(bNow), v.UnconfirmedKeys); serr == nil {
+			if _, _, exAcc, aerr := f.examinerSnapshotFor(v.Ledger); aerr == nil {
+				v.Today = spentBase + exAcc
+				v.ExaminerAccrued = exAcc
+				if rec != nil {
+					rec.Today = v.Today
+				}
+			}
+		}
+		return berr
+	}
+	d, nonDisputeEnds, disputeEnds := computeDecision()
+	exEvictCandidate := f.examiner != nil && v.ExaminerLive == 0 && needExaminer && exErr == nil && snapErr == nil && !v.hourlyUnknown() && f.o.MaxHourly > 0 && f.examiner.blockedHourly() > 0
+	billingSynced := false
+	var tickBillingErr error
+	if d.Launch > 0 || len(disputeEnds) > 0 || exEvictCandidate {
+		tickBillingErr = syncTickBilling()
+		billingSynced = true
+		d, nonDisputeEnds, disputeEnds = computeDecision()
 	}
 	projectAfterEnds := func(ends []Ending) (endingWorkers map[*Worker]bool, projectedHourly float64, projectedLive int) {
 		endingWorkers = make(map[*Worker]bool, len(ends))
@@ -505,15 +546,7 @@ func tick(ctx context.Context, f *Fleet) (err error) {
 	// Make dispute-breaker evictions conditional on a replacement grader actually passing admission
 	// (no unknown hourly rates, no examiner/accounting error blocking launches, and at least one
 	// armed offer fitting post-eviction --max, --max-hourly, and remaining --daily-budget).
-	const disputeEvictWhy = "idle while a fresh machine is needed to break a dispute"
-	var nonDisputeEnds, disputeEnds []Ending
-	for _, e := range d.End {
-		if e.Why == disputeEvictWhy {
-			disputeEnds = append(disputeEnds, e)
-		} else {
-			nonDisputeEnds = append(nonDisputeEnds, e)
-		}
-	}
+	dailyBlocked := f.o.DailyBudget > 0 && (v.Today >= f.o.DailyBudget || tickBillingErr != nil)
 	if len(disputeEnds) > 0 {
 		launchReservedPre := reserved
 		if launchReservedPre == 0 && reserveSlotOnly && needExaminer {
@@ -525,7 +558,7 @@ func tick(ctx context.Context, f *Fleet) (err error) {
 		}
 		admitOK := !v.hourlyUnknown() && exErr == nil && snapErr == nil &&
 			f.o.MaxHourly > 0 &&
-			(f.o.DailyBudget <= 0 || v.Today < f.o.DailyBudget) &&
+			!dailyBlocked &&
 			(f.o.MaxWorkers <= 0 || f.o.MaxWorkers-launchReservedPre > 0)
 		var offers []Offer
 		if admitOK {
@@ -539,10 +572,12 @@ func tick(ctx context.Context, f *Fleet) (err error) {
 				}
 			}
 			// Re-check daily spend after offer search so a slow search that crossed --daily-budget
-			// does not evict warm idle dispute-breaker workers when replacement launch will be blocked.
+			// (or could not verify today's billing coverage for owned contracts) does not evict
+			// warm idle workers when replacement launch will be blocked/deferred.
 			if f.o.DailyBudget > 0 {
-				if todayNow, serr := f.currentSpentToday(ctx, v); serr == nil && todayNow >= f.o.DailyBudget {
+				if todayNow, serr := f.currentSpentToday(ctx, v); (serr == nil && todayNow >= f.o.DailyBudget) || serr != nil {
 					offers = nil
+					dailyBlocked = true
 				}
 			}
 		}
@@ -677,9 +712,9 @@ func tick(ctx context.Context, f *Fleet) (err error) {
 		d.End = append(nonDisputeEnds, keptDispute...)
 	}
 	// If a required managed examiner is absent and blocked by --max or --max-hourly, reclaim
-	// headroom from idle (waiting) workers ONLY when evicting available idle workers satisfies
-	// BOTH --max and --max-hourly for the cheapest feasible examiner offer.
-	if f.examiner != nil && v.ExaminerLive == 0 && needExaminer && exErr == nil && snapErr == nil && !v.hourlyUnknown() && f.o.MaxHourly > 0 {
+	// headroom from idle (waiting) workers ONLY when daily budget / billing coverage allows the
+	// examiner rental and evicting available idle workers satisfies BOTH --max and --max-hourly.
+	if f.examiner != nil && v.ExaminerLive == 0 && needExaminer && exErr == nil && snapErr == nil && !v.hourlyUnknown() && f.o.MaxHourly > 0 && !dailyBlocked {
 		if needHourly := f.examiner.blockedHourly(); needHourly > 0 {
 			endingWorkers, projectedHourly, projectedLive := projectAfterEnds(d.End)
 			needSlot := f.o.MaxWorkers > 0 && projectedLive >= f.o.MaxWorkers
@@ -782,6 +817,9 @@ func tick(ctx context.Context, f *Fleet) (err error) {
 		launchN = 0
 	}
 	rec.Rented, err = f.launchExcluding(ctx, v, launchN, d.LaunchLong, d.LaunchEarly, d.LaunchRuns, d.ExamDue, evicted)
+	if !billingSynced {
+		_ = syncTickBilling()
+	}
 	return err
 }
 
@@ -871,7 +909,10 @@ func reconcileExaminerOnce(ctx context.Context, f *Fleet) error {
 				}
 				if acctErr == nil {
 					var nerr error
-					if rentals, nerr = f.note(ctx, l, rentals, answered); nerr != nil {
+					// Skip pre-teardown billing sync here so automatic examiner teardown runs DELETE
+					// immediately before any /api/v0/charges call; Examiner.Reconcile syncs billing
+					// post-teardown and refreshes via budget.CurrentSpentToday before any paid create.
+					if rentals, nerr = f.noteWith(ctx, l, rentals, answered, false); nerr != nil {
 						acctErr = fmt.Errorf("reconciling fleet ledger: %w", nerr)
 					}
 				}
@@ -978,7 +1019,7 @@ func reconcileExaminerOnce(ctx context.Context, f *Fleet) error {
 			today = t
 		}
 	}
-	_, _, exAccrued, snapErr := f.examinerSnapshot()
+	_, _, exAccrued, snapErr := f.examinerSnapshotFor(l)
 	if snapErr != nil && acctErr == nil {
 		acctErr = snapErr
 	}
@@ -994,16 +1035,20 @@ func reconcileExaminerOnce(ctx context.Context, f *Fleet) error {
 	if l != nil && acctErr == nil {
 		budget.CurrentSpentToday = func() (float64, error) {
 			now := f.now()
-			f.refreshStaleDatedCharges(ctx, l, answeredMarkets, now)
+			billingErr := f.refreshStaleDatedCharges(ctx, l, answeredMarkets, now)
 			spentBase, serr := f.spentFor(l, startOfDay(now), unconfirmed)
 			if serr != nil {
 				return 0, fmt.Errorf("reading daily spend: %w", serr)
 			}
-			_, _, exAcc, aerr := f.examinerSnapshot()
+			_, _, exAcc, aerr := f.examinerSnapshotFor(l)
 			if aerr != nil {
 				return 0, aerr
 			}
-			return spentBase + exAcc, nil
+			tot := spentBase + exAcc
+			if f.o.DailyBudget > 0 && tot < f.o.DailyBudget && billingErr != nil {
+				return 0, billingErr
+			}
+			return tot, nil
 		}
 	}
 	if err := f.examiner.Reconcile(ctx, w, budget); err != nil {

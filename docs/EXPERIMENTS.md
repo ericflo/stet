@@ -813,16 +813,24 @@ GPU scoring)*.
    - **Per-round compute & cost vs Season 2:**
      At `standard` scale (`65.5M` tokens), one grading pass takes `~19.5 min` on an RTX 5090
      (`~$0.15` at `$0.45/h`), `~30 min` on an RTX 4090 (`~$0.22` at `$0.43/h`), or `~55 min` on an
-     RTX 3090 (`~$0.20` at `$0.22/h`), versus `$0.041–$0.046` per training in Season 2. A typical
-     10-script Season 3 round runs 12 trainings (`10` scripts + `2` baselines) = **`~$1.80` of
-     grading compute** (vs `~$0.55` in Season 2) plus **`~$0.15–$0.20/round`** for the automated
-     ephemeral 1× RTX 5090 `Inkling-2-Mini` examiner on free/negligible-ingress Vast.ai hosts
-     (`inet_down_cost ≈ $0/GB`; measured cold-start `14.27 min` / `$0.147` rent-to-synth-done at
-     `$0.619/h` via `stet-cloud --examiner-addr 127.0.0.1:8000`; metered hosts add `18 GB ×
-     inet_down_cost` for the model pull—which `stet-cloud` now includes in offer selection and
-     daily spend accounting—plus any metered uncached container image bytes) and curator runs/boot overhead
-     (**`~$3–$5` all-in per round**, ~`2.5–3×` Season 2's `$1.57–$2.16`, while on-demand draws keep
-     idle days at `$0/day`).
+     RTX 3090 (`~$0.20` at `$0.22/h`), versus `$0.041–$0.046` per training in Season 2. For a
+     10-script Season 3 round (assuming 100% operator-rented RTX 5090s at `$0.15/pass`, before
+     subtracting passes contributed by volunteer-paid GPUs):
+     - **Single-grade scenario** (1 curator run / 1 counted grade per script -> `10` script
+       trainings + `2` baselines = **`12` passes**): **`~$1.80`** of grading compute (vs `~$0.55`
+       in Season 2).
+     - **Replicated 2-grade scenario** (2 matching curator runs per entry, where `server/judge.go`
+       requests 2 independent counted grades per script -> `20` script trainings + `2` baselines =
+       **`22` passes**): **`~$3.30`** of grading compute.
+     Add **`~$0.15–$0.20/round`** for the automated ephemeral 1× RTX 5090 `Inkling-2-Mini` examiner
+     on free/negligible-ingress Vast.ai hosts (`inet_down_cost ≈ $0/GB`; measured cold-start
+     `14.27 min` / `$0.147` rent-to-synth-done at `$0.619/h` via
+     `stet-cloud --examiner-addr 127.0.0.1:8000`; metered hosts add `18 GB × inet_down_cost` for
+     the model pull—which `stet-cloud` includes in offer selection and daily spend accounting—plus
+     any metered uncached container image bytes) and curator runs/boot overhead (**`~$3–$5` all-in**
+     for the single-grade scenario, **`~$4.50–$6.50` all-in** for the replicated 2-grade scenario
+     if 100% operator-rented, minus volunteer-paid GPU time; on-demand draws keep idle days at
+     `$0/day`).
 
 ## Still to measure
 
