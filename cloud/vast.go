@@ -781,7 +781,7 @@ func vastInstanceRental(i vastInstance) Rental {
 	if i.Label != nil {
 		name = *i.Label
 	}
-	price, basePrice, diskCost, partial := vastInstanceRate(i)
+	price, basePrice, diskCost, partial, conflict := vastInstanceRateInfo(i)
 	diskCost = vastStoppedDiskCost(state, i.DPHTotal, basePrice, diskCost)
 	diskCostUnknown := vastStoppedDiskCostUnknown(state, status, i, basePrice, diskCost)
 	fixedEst := workerOfferTransferDollars(i.InetDownCost, workerGraderDownloadGB)
@@ -800,7 +800,7 @@ func vastInstanceRental(i vastInstance) Rental {
 		ObservedTransferDown: tr.Down, TransferDownObserved: tr.DownObserved, TransferDownUnpriced: tr.DownUnpriced,
 		ObservedTransferUp: tr.Up, TransferUpObserved: tr.UpObserved, TransferUpUnpriced: tr.UpUnpriced,
 		ObservedTransferTotal: tr.Total, TransferTotalObserved: tr.TotalObserved, TransferTotalUnpriced: tr.TotalUnpriced,
-		PartialRate: partial, State: state, Offline: offline, Status: status, Created: created}
+		PartialRate: partial, RateConflict: conflict, State: state, Offline: offline, Status: status, Created: created}
 	r.Phase = status
 	if r.Phase == "" {
 		r.Phase = "scheduling"
@@ -908,9 +908,11 @@ func decodeVastRow(i vastInstance) vastDecodedRow {
 		}
 	}
 	_, _, _, _, conflict := vastInstanceRateInfo(i)
+	rental := vastInstanceRental(i)
+	rental.RateConflict = conflict
 	row := vastDecodedRow{
 		id:               i.ID,
-		rental:           vastInstanceRental(i),
+		rental:           rental,
 		publicIP:         strings.TrimSpace(i.PublicIPAddr),
 		hostPort:         hostPort,
 		examinerTransfer: examinerOfferTransferDollars(i.InetDownCost),
@@ -1101,13 +1103,29 @@ func mergeVastDecodedRows(prev, cur vastDecodedRow) (vastDecodedRow, error) {
 	if tr.UpObserved {
 		tr.Up = max(trA.Up, trB.Up)
 	}
-	if !tr.TotalObserved {
-		tr.TotalUnpriced = trA.TotalUnpriced || trB.TotalUnpriced
-		tr.DownUnpriced = (trA.DownUnpriced && !(trB.DownObserved && cur.downBilled.present && cur.downBilled.ok && (!prev.downBilled.present || !prev.downBilled.ok || cur.downBilled.val >= prev.downBilled.val-1e-9))) ||
-			(trB.DownUnpriced && !(trA.DownObserved && prev.downBilled.present && prev.downBilled.ok && (!cur.downBilled.present || !cur.downBilled.ok || prev.downBilled.val >= cur.downBilled.val-1e-9)))
-		tr.UpUnpriced = (trA.UpUnpriced && !(trB.UpObserved && cur.upBilled.present && cur.upBilled.ok && (!prev.upBilled.present || !prev.upBilled.ok || cur.upBilled.val >= prev.upBilled.val-1e-9))) ||
-			(trB.UpUnpriced && !(trA.UpObserved && prev.upBilled.present && prev.upBilled.ok && (!cur.upBilled.present || !cur.upBilled.ok || prev.upBilled.val >= cur.upBilled.val-1e-9)))
-	}
+	// Preserve unpriced directional/total usage on one page unless the other page's priced
+	// directional counter OR authoritative total can be shown to cover at least that same billed
+	// volume (never let a stale zero transfer_cost / zero inet_down_billed from an earlier page
+	// erase 20 GB of unpriced usage on a later page).
+	prevCoversCurDown := (trA.DownObserved || trA.TotalObserved) && prev.downBilled.present && prev.downBilled.ok &&
+		cur.downBilled.present && cur.downBilled.ok && prev.downBilled.val >= cur.downBilled.val-1e-9
+	curCoversPrevDown := (trB.DownObserved || trB.TotalObserved) && cur.downBilled.present && cur.downBilled.ok &&
+		prev.downBilled.present && prev.downBilled.ok && cur.downBilled.val >= prev.downBilled.val-1e-9
+	tr.DownUnpriced = (trA.DownUnpriced && !curCoversPrevDown) || (trB.DownUnpriced && !prevCoversCurDown)
+
+	prevCoversCurUp := (trA.UpObserved || trA.TotalObserved) && prev.upBilled.present && prev.upBilled.ok &&
+		cur.upBilled.present && cur.upBilled.ok && prev.upBilled.val >= cur.upBilled.val-1e-9
+	curCoversPrevUp := (trB.UpObserved || trB.TotalObserved) && cur.upBilled.present && cur.upBilled.ok &&
+		prev.upBilled.present && prev.upBilled.ok && cur.upBilled.val >= prev.upBilled.val-1e-9
+	tr.UpUnpriced = (trA.UpUnpriced && !curCoversPrevUp) || (trB.UpUnpriced && !prevCoversCurUp)
+
+	prevCoversCurTotal := trA.TotalObserved &&
+		(!cur.downBilled.present || !cur.downBilled.ok || (prev.downBilled.present && prev.downBilled.ok && prev.downBilled.val >= cur.downBilled.val-1e-9)) &&
+		(!cur.upBilled.present || !cur.upBilled.ok || (prev.upBilled.present && prev.upBilled.ok && prev.upBilled.val >= cur.upBilled.val-1e-9))
+	curCoversPrevTotal := trB.TotalObserved &&
+		(!prev.downBilled.present || !prev.downBilled.ok || (cur.downBilled.present && cur.downBilled.ok && cur.downBilled.val >= prev.downBilled.val-1e-9)) &&
+		(!prev.upBilled.present || !prev.upBilled.ok || (cur.upBilled.present && cur.upBilled.ok && cur.upBilled.val >= prev.upBilled.val-1e-9))
+	tr.TotalUnpriced = (trA.TotalUnpriced && !curCoversPrevTotal) || (trB.TotalUnpriced && !prevCoversCurTotal)
 	if tr.TotalObserved || tr.DownObserved || tr.UpObserved {
 		eff := 0.0
 		if tr.DownObserved {
@@ -1148,11 +1166,12 @@ func mergeVastDecodedRows(prev, cur vastDecodedRow) (vastDecodedRow, error) {
 		priceConflict = true
 		rOut.PartialRate = true
 	}
-	// Preserve any explicit intra-row or cross-row pricing conflict so a clean top-level total on
-	// another page cannot silently clear an explicit pricing discrepancy.
+	// Preserve any explicit intra-row or cross-row pricing conflict so neither another page nor a
+	// previously saved rate in fleet.json can silently clear contradictory current pricing.
 	out.rateConflict = prev.rateConflict || cur.rateConflict || priceConflict
 	if out.rateConflict {
 		rOut.PartialRate = true
+		rOut.RateConflict = true
 	}
 	out.rental = rOut
 	return out, nil
@@ -1163,6 +1182,10 @@ func mergeVastDecodedRows(prev, cur vastDecodedRow) (vastDecodedRow, error) {
 // and label_counts coverage) while computing monetary amounts strictly within each row before
 // merging duplicate copies across overlapping pages.
 func (m *vastMarket) listVastRows(ctx context.Context) ([]vastDecodedRow, error) {
+	return m.listVastRowsWith(ctx, true)
+}
+
+func (m *vastMarket) listVastRowsWith(ctx context.Context, retry bool) ([]vastDecodedRow, error) {
 	var all []vastDecodedRow
 	idxByID := map[int64]int{}
 	after := ""
@@ -1178,7 +1201,13 @@ func (m *vastMarket) listVastRows(ctx context.Context) ([]vastDecodedRow, error)
 		}
 		var raw json.RawMessage
 		// The path ends in a slash: without it Vast answers 301.
-		if _, err := m.a.do(ctx, "GET", "/api/v1/instances/?"+q.Encode(), nil, &raw); err != nil {
+		var err error
+		if retry {
+			_, err = m.a.do(ctx, "GET", "/api/v1/instances/?"+q.Encode(), nil, &raw)
+		} else {
+			_, err = m.a.doOnce(ctx, "GET", "/api/v1/instances/?"+q.Encode(), nil, &raw)
+		}
+		if err != nil {
 			return nil, err
 		}
 		p, err := decodeVastInstancesPage(raw)
@@ -1241,6 +1270,20 @@ func (m *vastMarket) listVastRows(ctx context.Context) ([]vastDecodedRow, error)
 
 func (m *vastMarket) Rentals(ctx context.Context) ([]Rental, error) {
 	rows, err := m.listVastRows(ctx)
+	if err != nil {
+		return nil, err
+	}
+	all := make([]Rental, 0, len(rows))
+	for _, row := range rows {
+		all = append(all, row.rental)
+	}
+	return all, nil
+}
+
+// RentalsOnce lists Vast.ai instances without retrying 429/5xx backoffs so emergency forced
+// shutdowns can check for extra owned contracts without stalling behind rate-limit sleeps.
+func (m *vastMarket) RentalsOnce(ctx context.Context) ([]Rental, error) {
+	rows, err := m.listVastRowsWith(ctx, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1800,7 +1843,7 @@ func (m *vastMarket) ListExaminers(ctx context.Context) ([]ExaminerInstance, err
 			ObservedTransferDown: r.ObservedTransferDown, TransferDownObserved: r.TransferDownObserved, TransferDownUnpriced: r.TransferDownUnpriced,
 			ObservedTransferUp: r.ObservedTransferUp, TransferUpObserved: r.TransferUpObserved, TransferUpUnpriced: r.TransferUpUnpriced,
 			ObservedTransferTotal: r.ObservedTransferTotal, TransferTotalObserved: r.TransferTotalObserved, TransferTotalUnpriced: r.TransferTotalUnpriced,
-			PartialRate: r.PartialRate, Created: r.Created,
+			PartialRate: r.PartialRate, RateConflict: r.RateConflict, Created: r.Created,
 		})
 	}
 	return all, nil

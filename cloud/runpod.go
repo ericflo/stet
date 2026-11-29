@@ -235,6 +235,10 @@ func (r *RunPod) doWithOpts(ctx context.Context, method, path string, body any, 
 
 // pods lists every pod on the account.
 func (r *RunPod) pods(ctx context.Context) ([]Pod, error) {
+	return r.podsWith(ctx, true)
+}
+
+func (r *RunPod) podsWith(ctx context.Context, retry bool) ([]Pod, error) {
 	var all []Pod
 	cursor := ""
 	seenCursors := map[string]bool{}
@@ -244,7 +248,13 @@ func (r *RunPod) pods(ctx context.Context) ([]Pod, error) {
 			q.Set("cursor", cursor)
 		}
 		var raw json.RawMessage
-		if _, err := r.do(ctx, "GET", "/pods?"+q.Encode(), nil, &raw); err != nil {
+		var err error
+		if retry {
+			_, err = r.do(ctx, "GET", "/pods?"+q.Encode(), nil, &raw)
+		} else {
+			_, err = r.doOnce(ctx, "GET", "/pods?"+q.Encode(), nil, &raw)
+		}
+		if err != nil {
 			return nil, err
 		}
 		b := bytes.TrimSpace(raw)

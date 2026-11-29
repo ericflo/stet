@@ -91,6 +91,10 @@ func saladMaker(name string) string {
 
 // gpuClasses are the classes Salad rents, asked again every ten minutes at most.
 func (m *saladMarket) gpuClasses(ctx context.Context) ([]saladClass, error) {
+	return m.gpuClassesWith(ctx, true)
+}
+
+func (m *saladMarket) gpuClassesWith(ctx context.Context, retry bool) ([]saladClass, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.classes != nil && m.now().Sub(m.classesAt) < 10*time.Minute {
@@ -99,7 +103,13 @@ func (m *saladMarket) gpuClasses(ctx context.Context) ([]saladClass, error) {
 	var out struct {
 		Items []saladClass `json:"items"`
 	}
-	if _, err := m.a.do(ctx, "GET", m.orgPath()+"/gpu-classes", nil, &out); err != nil {
+	var err error
+	if retry {
+		_, err = m.a.do(ctx, "GET", m.orgPath()+"/gpu-classes", nil, &out)
+	} else {
+		_, err = m.a.doOnce(ctx, "GET", m.orgPath()+"/gpu-classes", nil, &out)
+	}
+	if err != nil {
 		return nil, err
 	}
 	m.classes, m.classesAt = out.Items, m.now()
@@ -211,8 +221,8 @@ func (m *saladMarket) Rent(ctx context.Context, o Offer, l Launch) (*Rental, err
 		state = "starting"
 	}
 	r := &Rental{Market: "salad", ID: name, Name: l.Name, Card: o.Card, Price: o.Price, State: state, Status: out.CurrentState.Status, Created: time.Now()}
-	if out.CurrentState.Counts != nil {
-		running := max(0, out.CurrentState.Counts.Running)
+	if out.CurrentState.Counts != nil && out.CurrentState.Counts.Running != nil && *out.CurrentState.Counts.Running >= 0 {
+		running := *out.CurrentState.Counts.Running
 		r.BillableReplicas = running
 		if running == 0 || validRate(o.Price) {
 			r.HasBillablePrice = true
@@ -220,7 +230,7 @@ func (m *saladMarket) Rent(ctx context.Context, o Offer, l Launch) (*Rental, err
 				r.BillablePrice = o.Price * float64(running)
 			}
 		}
-	} else if state == "starting" || state == "stopped" {
+	} else if out.CurrentState.Counts == nil && (state == "starting" || state == "stopped") {
 		// Salad does not bill container instances while allocating/creating before entering running.
 		r.HasBillablePrice = true
 		r.BillableReplicas = 0
@@ -230,10 +240,17 @@ func (m *saladMarket) Rent(ctx context.Context, o Offer, l Launch) (*Rental, err
 }
 
 type saladStatusCounts struct {
-	Allocating int `json:"allocating_count"`
-	Creating   int `json:"creating_count"`
-	Running    int `json:"running_count"`
-	Stopping   int `json:"stopping_count"`
+	Allocating *int `json:"allocating_count"`
+	Creating   *int `json:"creating_count"`
+	Running    *int `json:"running_count"`
+	Stopping   *int `json:"stopping_count"`
+}
+
+func saladCountVal(p *int) int {
+	if p == nil || *p < 0 {
+		return 0
+	}
+	return *p
 }
 
 // saladGroup is one container group, of the fields read here.
@@ -269,12 +286,19 @@ func saladState(status string) string {
 }
 
 func saladGroupRental(g saladGroup, byID map[string]saladClass) Rental {
-	var c saladStatusCounts
+	var allocating, creating, running, stopping int
 	hasCounts := g.CurrentState.Counts != nil
+	hasRunningCount := false
 	if hasCounts {
-		c = *g.CurrentState.Counts
+		allocating = saladCountVal(g.CurrentState.Counts.Allocating)
+		creating = saladCountVal(g.CurrentState.Counts.Creating)
+		stopping = saladCountVal(g.CurrentState.Counts.Stopping)
+		if g.CurrentState.Counts.Running != nil && *g.CurrentState.Counts.Running >= 0 {
+			running = *g.CurrentState.Counts.Running
+			hasRunningCount = true
+		}
 	}
-	active := max(0, c.Allocating) + max(0, c.Creating) + max(0, c.Running) + max(0, c.Stopping)
+	active := allocating + creating + running + stopping
 	state := saladState(g.CurrentState.Status)
 	if active > 0 && state != "starting" {
 		state = "running"
@@ -288,13 +312,13 @@ func saladGroupRental(g saladGroup, byID map[string]saladClass) Rental {
 		Replicas: replicas, State: state, Status: g.CurrentState.Status, Created: g.CreateTime,
 	}
 	switch {
-	case c.Running > 0:
+	case running > 0:
 		r.Up, r.Phase = "yes", "running"
-	case c.Creating > 0:
+	case creating > 0:
 		r.Up, r.Phase = "no", "creating: pulling the image"
-	case c.Allocating > 0:
+	case allocating > 0:
 		r.Up, r.Phase = "no", "allocating: looking for a node"
-	case c.Stopping > 0:
+	case stopping > 0:
 		r.Up, r.Phase = "no", "stopping"
 	default:
 		r.Up, r.Phase = "no", g.CurrentState.Status
@@ -335,10 +359,11 @@ func saladGroupRental(g saladGroup, byID map[string]saladClass) Rental {
 	}
 	// Salad bills only container instances in the "running" state (not allocating/creating/stopping),
 	// while requested Replicas and prospective Price still reserve admission slots and hourly headroom.
-	// Only mark HasBillablePrice=true when running_count==0 or unitPrice is known so an unpriced
-	// running group is never frozen as a $0/h ZeroBilled segment.
-	if hasCounts {
-		r.BillableReplicas = max(0, c.Running)
+	// Require an explicit non-negative running_count (not omitted/null) before recording a $0/h
+	// billable rate on a running group, and only mark HasBillablePrice=true when running_count==0
+	// or unitPrice is known so an unpriced running group is never frozen as a $0/h ZeroBilled segment.
+	if hasRunningCount {
+		r.BillableReplicas = running
 		if r.BillableReplicas == 0 {
 			r.HasBillablePrice = true
 			r.BillablePrice = 0
@@ -346,7 +371,7 @@ func saladGroupRental(g saladGroup, byID map[string]saladClass) Rental {
 			r.HasBillablePrice = true
 			r.BillablePrice = unitPrice * float64(r.BillableReplicas)
 		}
-	} else if state == "starting" || state == "stopped" {
+	} else if !hasCounts && (state == "starting" || state == "stopped") {
 		r.HasBillablePrice = true
 		r.BillableReplicas = 0
 		r.BillablePrice = 0
@@ -360,8 +385,22 @@ func saladGroupRental(g saladGroup, byID map[string]saladClass) Rental {
 // Rentals are the project's container groups, each one machine. A group's display name is
 // the worker key's handle; its name has more after it, since Salad never takes a name twice.
 func (m *saladMarket) Rentals(ctx context.Context) ([]Rental, error) {
+	return m.rentalsWith(ctx, true)
+}
+
+func (m *saladMarket) RentalsOnce(ctx context.Context) ([]Rental, error) {
+	return m.rentalsWith(ctx, false)
+}
+
+func (m *saladMarket) rentalsWith(ctx context.Context, retry bool) ([]Rental, error) {
 	var raw json.RawMessage
-	if _, err := m.a.do(ctx, "GET", m.orgPath()+"/projects/"+url.PathEscape(m.project)+"/containers", nil, &raw); err != nil {
+	var err error
+	if retry {
+		_, err = m.a.do(ctx, "GET", m.orgPath()+"/projects/"+url.PathEscape(m.project)+"/containers", nil, &raw)
+	} else {
+		_, err = m.a.doOnce(ctx, "GET", m.orgPath()+"/projects/"+url.PathEscape(m.project)+"/containers", nil, &raw)
+	}
+	if err != nil {
 		return nil, err
 	}
 	b := bytes.TrimSpace(raw)
@@ -382,7 +421,7 @@ func (m *saladMarket) Rentals(ctx context.Context) ([]Rental, error) {
 	if err := json.Unmarshal(ib, &items); err != nil {
 		return nil, err
 	}
-	classes, _ := m.gpuClasses(ctx) // for the price; without them it is not known
+	classes, _ := m.gpuClassesWith(ctx, retry) // for the price; without them it is not known
 	byID := map[string]saladClass{}
 	for _, c := range classes {
 		byID[c.ID] = c
@@ -396,8 +435,22 @@ func (m *saladMarket) Rentals(ctx context.Context) ([]Rental, error) {
 
 // Lookup verifies one Salad container group directly by ID when a listing omits it.
 func (m *saladMarket) Lookup(ctx context.Context, id string) (*Rental, bool, error) {
+	return m.lookupWith(ctx, id, true)
+}
+
+func (m *saladMarket) LookupOnce(ctx context.Context, id string) (*Rental, bool, error) {
+	return m.lookupWith(ctx, id, false)
+}
+
+func (m *saladMarket) lookupWith(ctx context.Context, id string, retry bool) (*Rental, bool, error) {
 	var g saladGroup
-	status, err := m.a.do(ctx, "GET", m.orgPath()+"/projects/"+url.PathEscape(m.project)+"/containers/"+url.PathEscape(id), nil, &g)
+	var status int
+	var err error
+	if retry {
+		status, err = m.a.do(ctx, "GET", m.orgPath()+"/projects/"+url.PathEscape(m.project)+"/containers/"+url.PathEscape(id), nil, &g)
+	} else {
+		status, err = m.a.doOnce(ctx, "GET", m.orgPath()+"/projects/"+url.PathEscape(m.project)+"/containers/"+url.PathEscape(id), nil, &g)
+	}
 	if status == 404 {
 		return nil, false, nil
 	}
@@ -407,7 +460,7 @@ func (m *saladMarket) Lookup(ctx context.Context, id string) (*Rental, bool, err
 	if g.Name == "" || g.Name != id {
 		return nil, false, fmt.Errorf("Salad lookup for %q returned unexpected container group %q", id, g.Name)
 	}
-	classes, _ := m.gpuClasses(ctx)
+	classes, _ := m.gpuClassesWith(ctx, retry)
 	byID := map[string]saladClass{}
 	for _, c := range classes {
 		byID[c.ID] = c

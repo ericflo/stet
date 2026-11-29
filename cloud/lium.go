@@ -314,8 +314,22 @@ func liumPodRental(p liumPod) Rental {
 
 // Rentals are the pods the key may see: with pod visibility "own", those it rented.
 func (m *liumMarket) Rentals(ctx context.Context) ([]Rental, error) {
+	return m.rentalsWith(ctx, true)
+}
+
+func (m *liumMarket) RentalsOnce(ctx context.Context) ([]Rental, error) {
+	return m.rentalsWith(ctx, false)
+}
+
+func (m *liumMarket) rentalsWith(ctx context.Context, retry bool) ([]Rental, error) {
 	var raw json.RawMessage
-	if _, err := m.a.do(ctx, "GET", "/pods", nil, &raw); err != nil {
+	var err error
+	if retry {
+		_, err = m.a.do(ctx, "GET", "/pods", nil, &raw)
+	} else {
+		_, err = m.a.doOnce(ctx, "GET", "/pods", nil, &raw)
+	}
+	if err != nil {
 		return nil, err
 	}
 	b := bytes.TrimSpace(raw)
@@ -335,8 +349,22 @@ func (m *liumMarket) Rentals(ctx context.Context) ([]Rental, error) {
 
 // Lookup verifies one Lium pod directly by ID when a listing omits it.
 func (m *liumMarket) Lookup(ctx context.Context, id string) (*Rental, bool, error) {
+	return m.lookupWith(ctx, id, true)
+}
+
+func (m *liumMarket) LookupOnce(ctx context.Context, id string) (*Rental, bool, error) {
+	return m.lookupWith(ctx, id, false)
+}
+
+func (m *liumMarket) lookupWith(ctx context.Context, id string, retry bool) (*Rental, bool, error) {
 	var p liumPod
-	status, err := m.a.do(ctx, "GET", "/pods/"+url.PathEscape(id), nil, &p)
+	var status int
+	var err error
+	if retry {
+		status, err = m.a.do(ctx, "GET", "/pods/"+url.PathEscape(id), nil, &p)
+	} else {
+		status, err = m.a.doOnce(ctx, "GET", "/pods/"+url.PathEscape(id), nil, &p)
+	}
 	if status == 404 {
 		return nil, false, nil
 	}

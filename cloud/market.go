@@ -157,6 +157,7 @@ type Rental struct {
 	TransferTotalObserved bool    // true when the provider reported explicit combined transfer_cost
 	TransferTotalUnpriced bool    // true when the provider reported a malformed/non-finite transfer_cost or sum overflow
 	PartialRate           bool    // true when Price is a partial/base fallback lacking the provider's all-in total (e.g. Vast dph_total == 0)
+	RateConflict          bool    // true when the current listing contained contradictory pricing representations (cannot be cleared by a saved ledger rate)
 	State                 string  // starting, running, stopped; anything else is the market's own word
 	Offline               bool    // true when the provider confirms the instance is offline and exempt from compute and storage charges (e.g. Vast actual_status=offline)
 	Status                string  // the market's own word

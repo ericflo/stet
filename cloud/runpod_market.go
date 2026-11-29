@@ -85,7 +85,15 @@ func (m *runpodMarket) Rent(ctx context.Context, o Offer, l Launch) (*Rental, er
 }
 
 func (m *runpodMarket) Rentals(ctx context.Context) ([]Rental, error) {
-	pods, err := m.rp.pods(ctx)
+	return m.rentalsWith(ctx, true)
+}
+
+func (m *runpodMarket) RentalsOnce(ctx context.Context) ([]Rental, error) {
+	return m.rentalsWith(ctx, false)
+}
+
+func (m *runpodMarket) rentalsWith(ctx context.Context, retry bool) ([]Rental, error) {
+	pods, err := m.rp.podsWith(ctx, retry)
 	if err != nil {
 		return nil, err
 	}
@@ -134,8 +142,22 @@ func (m *runpodMarket) inspect(ctx context.Context, id string) (*Rental, error) 
 
 // Lookup verifies one pod directly by ID when a listing omits it.
 func (m *runpodMarket) Lookup(ctx context.Context, id string) (*Rental, bool, error) {
+	return m.lookupWith(ctx, id, true)
+}
+
+func (m *runpodMarket) LookupOnce(ctx context.Context, id string) (*Rental, bool, error) {
+	return m.lookupWith(ctx, id, false)
+}
+
+func (m *runpodMarket) lookupWith(ctx context.Context, id string, retry bool) (*Rental, bool, error) {
 	var p Pod
-	status, err := m.rp.do(ctx, "GET", "/pods/"+url.PathEscape(id), nil, &p)
+	var status int
+	var err error
+	if retry {
+		status, err = m.rp.do(ctx, "GET", "/pods/"+url.PathEscape(id), nil, &p)
+	} else {
+		status, err = m.rp.doOnce(ctx, "GET", "/pods/"+url.PathEscape(id), nil, &p)
+	}
 	if status == 404 {
 		return nil, false, nil
 	}

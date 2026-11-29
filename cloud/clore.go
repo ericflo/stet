@@ -335,7 +335,15 @@ type cloreRental struct {
 }
 
 func (m *cloreMarket) Rentals(ctx context.Context) ([]Rental, error) {
-	os, err := m.orders(ctx)
+	return m.rentalsWith(ctx, true)
+}
+
+func (m *cloreMarket) RentalsOnce(ctx context.Context) ([]Rental, error) {
+	return m.rentalsWith(ctx, false)
+}
+
+func (m *cloreMarket) rentalsWith(ctx context.Context, retry bool) ([]Rental, error) {
+	os, err := m.ordersWith(ctx, retry)
 	if err != nil {
 		return nil, err
 	}
@@ -348,8 +356,12 @@ func (m *cloreMarket) Rentals(ctx context.Context) ([]Rental, error) {
 
 // orders are the account's orders, with the server each is on.
 func (m *cloreMarket) orders(ctx context.Context) ([]cloreRental, error) {
+	return m.ordersWith(ctx, true)
+}
+
+func (m *cloreMarket) ordersWith(ctx context.Context, retry bool) ([]cloreRental, error) {
 	var orders []cloreOrder
-	if err := m.do(ctx, "GET", "/my_orders", nil, func(raw []byte) error {
+	decode := func(raw []byte) error {
 		var out struct {
 			Orders json.RawMessage `json:"orders"`
 		}
@@ -361,7 +373,14 @@ func (m *cloreMarket) orders(ctx context.Context) ([]cloreRental, error) {
 			return &APIError{Market: "clore", Status: 200, Detail: "missing orders array in inventory response"}
 		}
 		return json.Unmarshal(ob, &orders)
-	}); err != nil {
+	}
+	var err error
+	if retry {
+		err = m.do(ctx, "GET", "/my_orders", nil, decode)
+	} else {
+		err = m.doOnce(ctx, "GET", "/my_orders", nil, decode)
+	}
+	if err != nil {
 		return nil, err
 	}
 	var rentals []cloreRental

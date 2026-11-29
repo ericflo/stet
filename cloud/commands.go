@@ -1396,10 +1396,26 @@ func cmdUpRentals(ctx context.Context, f *Fleet, n int) ([]*Rental, error) {
 	return rented, err
 }
 
-// cmdDownForcedNamed attempts an immediate, provider-scoped forced shutdown for handles/contract
-// IDs already recorded in local fleet.json without touching unrelated markets (e.g. a rate-limited
-// Lium account) or waiting on the Stet coordinator's /admin/work endpoint. It returns any
-// requested handles not found locally so cmdDown can fall back to a broader lookup for those alone.
+type rentalListerOnce interface {
+	RentalsOnce(context.Context) ([]Rental, error)
+}
+
+// cmdDownForcedNamed handles `down --force <handle-or-id>...` directly for worker handles and
+// contract IDs already recorded in local fleet.json without touching unrelated markets (e.g. a
+// rate-limited Lium account) or waiting on the Stet coordinator's /admin/work endpoint:
+//  1. Exact-ID selections stay strictly bound to their recorded (market, ID) and never expand by
+//     provider display name or unowned account rows.
+//  2. Known recorded contract IDs terminate immediately via non-blocking LookupOnce + direct
+//     m.End BEFORE any inventory listing so target-provider 429 inventory backoff cannot stall
+//     teardown.
+//  3. Handle selections then perform a non-blocking RentalsOnce pass across the handle's recorded
+//     and pending markets to resolve/end any pending creates and additional owned contracts on
+//     those providers.
+//  4. Coordinator jobs are released only after re-checking the full ledger (l.Pods and l.Pending)
+//     to confirm no surviving or unresolved contract remains for that worker key.
+//
+// It returns any requested tokens not found locally so cmdDown can fall back to a broader lookup
+// for those alone.
 func cmdDownForcedNamed(ctx context.Context, f *Fleet, handles []string) (remaining []string, handledAll bool, err error) {
 	if len(handles) == 0 {
 		return nil, false, nil
@@ -1426,15 +1442,33 @@ func cmdDownForcedNamed(ctx context.Context, f *Fleet, handles []string) (remain
 	if serr != nil {
 		bookkeepingErr = errors.Join(bookkeepingErr, serr)
 	}
-	want := map[string]bool{}
-	for _, h := range handles {
-		if h != "" {
-			want[h] = true
+
+	keyByHandle := map[string]*Key{}
+	knownHandles := map[string]bool{}
+	for _, k := range f.keys {
+		if k != nil && k.Handle != "" {
+			keyByHandle[k.Handle] = k
+			knownHandles[k.Handle] = true
 		}
 	}
+	wantHandles := map[string]bool{}
+	wantExactIDs := map[string]bool{}
+	for _, h := range handles {
+		if h == "" {
+			continue
+		}
+		if knownHandles[h] {
+			wantHandles[h] = true
+		} else {
+			wantExactIDs[h] = true
+		}
+	}
+
 	matchedPodKeySet := map[string]bool{}
 	var matchedPodKeys []string
 	matchedWant := map[string]bool{}
+	matchedHandles := map[string]bool{}
+	scanMarketSet := map[string]bool{}
 	for key, rec := range l.Pods {
 		if rec == nil {
 			continue
@@ -1442,27 +1476,33 @@ func cmdDownForcedNamed(ctx context.Context, f *Fleet, handles []string) (remain
 		if spentSum != nil && spentSum.hasContract(rec.market(), rec.ID) {
 			continue
 		}
-		if want[rec.Handle] || want[rec.ID] {
+		byHandle := wantHandles[rec.Handle]
+		byID := wantExactIDs[rec.ID]
+		if byHandle || byID {
 			matchedPodKeySet[key] = true
 			matchedPodKeys = append(matchedPodKeys, key)
-			if want[rec.Handle] {
+			if byHandle {
 				matchedWant[rec.Handle] = true
+				matchedHandles[rec.Handle] = true
+				scanMarketSet[rec.market()] = true
 			}
-			if want[rec.ID] {
+			if byID {
 				matchedWant[rec.ID] = true
 			}
 		}
 	}
-	pendingOnlyWant := map[string]bool{}
-	for _, pr := range l.Pending {
-		if pr == nil || (spentSum != nil && spentSum.byPendingID[pr.ID]) {
+	var matchedPendingIDs []string
+	for id, pr := range l.Pending {
+		if pr == nil || (spentSum != nil && spentSum.byPendingID[id]) {
 			continue
 		}
-		if want[pr.Handle] && !matchedWant[pr.Handle] {
-			pendingOnlyWant[pr.Handle] = true
-		}
-		if want[pr.ID] && !matchedWant[pr.ID] {
-			pendingOnlyWant[pr.ID] = true
+		if wantHandles[pr.Handle] {
+			matchedPendingIDs = append(matchedPendingIDs, id)
+			matchedWant[pr.Handle] = true
+			matchedHandles[pr.Handle] = true
+			if pr.Market != "" {
+				scanMarketSet[pr.Market] = true
+			}
 		}
 	}
 	for _, h := range handles {
@@ -1470,130 +1510,25 @@ func cmdDownForcedNamed(ctx context.Context, f *Fleet, handles []string) (remain
 			remaining = append(remaining, h)
 		}
 	}
-	if len(matchedPodKeys) == 0 {
+	if len(matchedPodKeys) == 0 && len(matchedPendingIDs) == 0 {
 		if flushed && !f.o.DryRun {
 			_ = f.writeLedger(l)
 		}
 		return handles, false, nil
 	}
-
-	targetMarketSet := map[string]bool{}
-	for _, key := range matchedPodKeys {
-		if rec := l.Pods[key]; rec != nil {
-			targetMarketSet[rec.market()] = true
-		}
-	}
-	targetMarkets := make([]string, 0, len(targetMarketSet))
-	for mName := range targetMarketSet {
-		targetMarkets = append(targetMarkets, mName)
-	}
-	sort.Strings(targetMarkets)
+	sort.Strings(matchedPodKeys)
+	sort.Strings(matchedPendingIDs)
 
 	now := f.now()
-	byKey := map[string]*Rental{}
-	for _, mName := range targetMarkets {
-		m := f.market(mName)
-		if m == nil {
-			continue
-		}
-		rs, merr := m.Rentals(ctx)
-		if merr != nil {
-			f.say("could not refresh %s before forced shutdown (%v); attempting direct termination of recorded contract(s)", marketTitle(mName), merr)
-			bookkeepingErr = errors.Join(bookkeepingErr, fmt.Errorf("refreshing %s listing before forced shutdown: %w", marketTitle(mName), merr))
-			continue
-		}
-		for i := range rs {
-			if rs[i].Market == "" {
-				rs[i].Market = mName
-			}
-			key := ledgerKey(rs[i].Market, rs[i].ID)
-			if betterRental(byKey[key], &rs[i]) {
-				cp := rs[i]
-				byKey[key] = &cp
-			}
-		}
-		// Include any extra live/stopped/unknown contract on this same target market matching a
-		// requested handle/ID so all contracts for the handle on that provider end together.
-		for key, p := range byKey {
-			if p == nil || p.Market != mName || matchedPodKeySet[key] {
-				continue
-			}
-			if !p.live() && p.State != "stopped" {
-				continue
-			}
-			if spentSum != nil && spentSum.hasContract(p.Market, p.ID) {
-				continue
-			}
-			if !want[p.Name] && !want[p.ID] {
-				continue
-			}
-			if pendingOnlyWant[p.Name] || pendingOnlyWant[p.ID] {
-				continue
-			}
-			if l.Pods[key] == nil {
-				cost := 0.0
-				if validRate(p.Price) {
-					cost = p.Price
-				}
-				start := p.Created
-				if start.IsZero() {
-					start = now
-				}
-				replicas := 0
-				if p.live() && p.Replicas > 1 {
-					replicas = p.Replicas
-				}
-				l.Pods[key] = &podRecord{
-					ID: p.ID, Market: p.Market, Handle: p.Name, Host: p.Host, GPU: p.Card, Replicas: replicas,
-					Cost: cost, SpendRate: p.BillablePrice, HasSpendRate: p.Market == "salad" && p.HasBillablePrice && (p.BillableReplicas == 0 || validRate(p.BillablePrice)),
-					DiskCost: max(0, p.DiskCost), DiskCostUnknown: p.DiskCostUnknown,
-					FixedCost: max(0, p.FixedCost), FixedCostEstimated: p.FixedCostEstimated,
-					PartialCost: p.PartialRate || p.State == "stopped",
-					Start:       start, Alive: now, Tracked: true, Stopped: p.State == "stopped", Offline: p.State == "stopped" && p.Offline,
-				}
-			}
-			matchedPodKeySet[key] = true
-			matchedPodKeys = append(matchedPodKeys, key)
-			if want[p.Name] {
-				matchedWant[p.Name] = true
-			}
-			if want[p.ID] {
-				matchedWant[p.ID] = true
-			}
-		}
-	}
-	remaining = remaining[:0]
-	for _, h := range handles {
-		if h != "" && !matchedWant[h] {
-			remaining = append(remaining, h)
-		}
-	}
-	sort.Strings(matchedPodKeys)
+	targetView := &View{Ledger: l, UnconfirmedKeys: map[string]bool{}, UnknownRateKeys: map[string]string{}}
+	affectedHandles := map[string]bool{}
+	phase1HandledKeys := map[string]bool{}
+	phase1EndingHandles := map[string]string{}
+	var phase1Endings []Ending
+	phase1GoneChanged := false
 
-	keyByHandle := map[string]*Key{}
-	for _, k := range f.keys {
-		keyByHandle[k.Handle] = k
-	}
-	workersByHandle := map[string]*Worker{}
-	workerFor := func(handle string) *Worker {
-		if handle == "" {
-			return nil
-		}
-		if wk, ok := workersByHandle[handle]; ok {
-			return wk
-		}
-		k := keyByHandle[handle]
-		if k == nil {
-			return nil
-		}
-		wk := &Worker{Key: k}
-		workersByHandle[handle] = wk
-		return wk
-	}
-
-	var endings []Ending
-	alreadyGoneWorkers := map[string]*Worker{}
-	goneChanged := false
+	// Phase 1: Terminate known recorded contract IDs immediately without waiting on inventory
+	// listing retries/backoffs.
 	for _, key := range matchedPodKeys {
 		rec := l.Pods[key]
 		if rec == nil {
@@ -1603,71 +1538,429 @@ func cmdDownForcedNamed(ctx context.Context, f *Fleet, handles []string) (remain
 		if handle == "" {
 			handle = rec.ID
 		}
-		wk := workerFor(rec.Handle)
-		p := byKey[key]
-		if p != nil && (p.State == "gone" || p.State == "ended") {
-			statusWord := strings.ToLower(p.Status)
+		m := f.market(rec.market())
+		var fresh *Rental
+		if m != nil {
+			if luOnce, ok := m.(rentalLookupOnce); ok {
+				if p, exists, lerr := luOnce.LookupOnce(ctx, rec.ID); lerr == nil && exists && p != nil {
+					fresh = p
+				}
+			}
+		}
+		if fresh != nil && (fresh.State == "gone" || fresh.State == "ended") {
+			statusWord := strings.ToLower(fresh.Status)
 			if statusWord == "" {
-				statusWord = p.State
+				statusWord = fresh.State
 			}
 			if f.o.DryRun {
 				f.say("would end %s: its market already has it %s", handle, statusWord)
 				continue
 			}
-			reconcileRentalRateAt(rec, p, now)
+			endAt := resolveStopTime(rec.Start, now, fresh.EndedAt)
+			reconcileRentalRateAt(rec, fresh, endAt)
 			rec.Gone = true
 			rec.Why = "its market already has it " + statusWord
-			endAt := resolveStopTime(rec.Start, now, p.EndedAt)
+			pendingID := rec.PendingID
+			if pendingID != "" {
+				if pr := l.Pending[pendingID]; pr != nil {
+					f.preserveOtherPendingCandidateTransfers(l, pr, rec.ID, endAt)
+				}
+			}
 			if rerr := f.retire(l, key, endAt); rerr != nil {
 				f.say("ended %s on %s (its market already has it %s), but retiring to spent.jsonl failed: %v", handle, marketTitle(rec.market()), statusWord, rerr)
 				bookkeepingErr = errors.Join(bookkeepingErr, rerr)
 			} else {
-				f.event(p, handle, "gone", rec.Why)
+				if pendingID != "" {
+					delete(l.Pending, pendingID)
+				}
+				f.event(fresh, handle, "gone", rec.Why)
 				f.say("ended %s: its market already has it %s", handle, statusWord)
 			}
-			goneChanged = true
-			if wk != nil {
-				alreadyGoneWorkers[rec.Handle] = wk
+			phase1GoneChanged = true
+			phase1HandledKeys[key] = true
+			if rec.Handle != "" {
+				affectedHandles[rec.Handle] = true
 			}
 			continue
 		}
+		if f.o.DryRun {
+			f.say("would end %s: ended by hand", handle)
+			continue
+		}
 		var targetRental *Rental
-		if p != nil {
-			reconcileRentalRateAt(rec, p, now)
-			if p.live() {
-				rec.markLiveAt(now, p.ResumedAt)
-			} else if p.State == "stopped" {
-				rec.markStoppedStateAt(now, p.StoppedAt, p.Offline)
+		if fresh != nil {
+			reconcileRentalRateAt(rec, fresh, now)
+			if fresh.live() {
+				rec.markLiveAt(now, fresh.ResumedAt)
+			} else if fresh.State == "stopped" {
+				rec.markStoppedStateAt(now, fresh.StoppedAt, fresh.Offline)
 			}
-			cp := *p
+			cp := *fresh
 			targetRental = &cp
 		} else {
 			rr := recordedRental(rec, "as recorded")
 			targetRental = &rr
 		}
-		if wk != nil {
-			if wk.Rental == nil {
-				wk.Rental = targetRental
-			} else {
-				wk.ExtraRentals = append(wk.ExtraRentals, targetRental)
-			}
-		}
-		endings = append(endings, Ending{Worker: wk, Rental: targetRental, Why: "ended by hand", Forced: true})
+		phase1EndingHandles[key] = rec.Handle
+		// Pass Worker: nil so coordinator release waits until Phase 3 checks the full ledger.
+		phase1Endings = append(phase1Endings, Ending{Worker: nil, Rental: targetRental, Why: "ended by hand", Forced: true})
 	}
 
-	targetView := &View{Ledger: l, UnconfirmedKeys: map[string]bool{}, UnknownRateKeys: map[string]string{}}
-	var endErr, writeErr error
-	if len(endings) > 0 {
-		endErr, writeErr = f.endWithResults(ctx, targetView, endings)
-	} else if (flushed || goneChanged) && !f.o.DryRun {
-		writeErr = f.writeLedger(l)
+	var phase1EndErr, phase1WriteErr error
+	if len(phase1Endings) > 0 {
+		phase1EndErr, phase1WriteErr = f.endWithResults(ctx, targetView, phase1Endings)
+	} else if (flushed || phase1GoneChanged) && !f.o.DryRun {
+		phase1WriteErr = f.writeLedger(l)
 	}
-	for _, wk := range alreadyGoneWorkers {
-		if wk != nil && wk.Rental == nil {
-			f.release(ctx, []*Worker{wk})
+	for key, h := range phase1EndingHandles {
+		if l.Pods[key] == nil {
+			phase1HandledKeys[key] = true
+			if h != "" {
+				affectedHandles[h] = true
+			}
 		}
 	}
-	return remaining, len(remaining) == 0, errors.Join(endErr, writeErr, bookkeepingErr)
+
+	// Phase 2: For handle selections (never exact-ID-only selections), do a non-blocking scan of
+	// those handles' recorded and pending markets to resolve pending creates and stop any
+	// additional owned contracts on the same provider(s).
+	var phase2EndErr, phase2WriteErr error
+	if len(matchedHandles) > 0 && len(scanMarketSet) > 0 {
+		spentSum2, serr2 := f.readSpentSummaryWithPending(l)
+		if serr2 != nil {
+			bookkeepingErr = errors.Join(bookkeepingErr, serr2)
+		} else if spentSum2 != nil {
+			spentSum = spentSum2
+		}
+		scanMarkets := make([]string, 0, len(scanMarketSet))
+		for mName := range scanMarketSet {
+			scanMarkets = append(scanMarkets, mName)
+		}
+		sort.Strings(scanMarkets)
+
+		listedByMarket := map[string][]Rental{}
+		for _, mName := range scanMarkets {
+			m := f.market(mName)
+			if m == nil {
+				continue
+			}
+			var rs []Rental
+			var merr error
+			if lo, ok := m.(rentalListerOnce); ok {
+				rs, merr = lo.RentalsOnce(ctx)
+			} else {
+				listCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				rs, merr = m.Rentals(listCtx)
+				cancel()
+			}
+			if merr != nil {
+				f.say("could not refresh %s during forced shutdown (%v)", marketTitle(mName), merr)
+				bookkeepingErr = errors.Join(bookkeepingErr, fmt.Errorf("refreshing %s listing during forced shutdown: %w", marketTitle(mName), merr))
+				continue
+			}
+			for i := range rs {
+				if rs[i].Market == "" {
+					rs[i].Market = mName
+				}
+			}
+			listedByMarket[mName] = rs
+		}
+
+		now2 := f.now()
+		phase2HandledKeys := map[string]bool{}
+		phase2QueuedKeys := map[string]bool{}
+		phase2PendingKeys := map[string]bool{}
+		phase2EndingHandles := map[string]string{}
+		var phase2Endings []Ending
+		phase2Mutated := false
+
+		// 2A. Resolve any pending worker creates on answered scan markets for matchedHandles.
+		pendingClaimKeys := map[string]bool{}
+		var unresolvedPending []*pendingRent
+		var pkeys []string
+		for id, pr := range l.Pending {
+			if pr == nil {
+				continue
+			}
+			if spentSum != nil && spentSum.byPendingID[id] {
+				if !f.o.DryRun {
+					f.preserveOtherPendingCandidateTransfers(l, pr, "", now2)
+					delete(l.Pending, id)
+					phase2Mutated = true
+				}
+				continue
+			}
+			if _, ok := listedByMarket[pr.Market]; ok {
+				pkeys = append(pkeys, id)
+			}
+		}
+		sort.Strings(pkeys)
+		matchesByID, claimants := resolvePendingMatches(l, spentSum, listedByMarket, pkeys)
+		adopted := map[string]bool{}
+		for _, id := range pkeys {
+			pr := l.Pending[id]
+			if pr == nil {
+				continue
+			}
+			matches := matchesByID[id]
+			if !matchedHandles[pr.Handle] {
+				unresolvedPending = append(unresolvedPending, pr)
+				for _, cand := range matches {
+					if cand != nil {
+						pendingClaimKeys[ledgerKey(cand.Market, cand.ID)] = true
+					}
+				}
+				continue
+			}
+			if len(matches) == 0 {
+				unresolvedPending = append(unresolvedPending, pr)
+				f.say("%s has an unresolved pending worker create on %s: run `stet-cloud workers resolve --end`", pr.Handle, marketTitle(pr.Market))
+				continue
+			}
+			if len(matches) > 1 {
+				unresolvedPending = append(unresolvedPending, pr)
+				for _, cand := range matches {
+					if cand != nil {
+						pendingClaimKeys[ledgerKey(cand.Market, cand.ID)] = true
+						if !f.o.DryRun && addPendingCandidate(pr, cand.ID) {
+							phase2Mutated = true
+						}
+					}
+				}
+				f.say("%s has an unresolved pending worker create on %s matching %d contracts (%s): run `stet-cloud workers resolve --end`",
+					pr.Handle, marketTitle(pr.Market), len(matches), rentalIDList(matches))
+				continue
+			}
+			p := matches[0]
+			key := ledgerKey(p.Market, p.ID)
+			if len(claimants[key]) > 1 || adopted[key] {
+				unresolvedPending = append(unresolvedPending, pr)
+				pendingClaimKeys[key] = true
+				if !f.o.DryRun && addPendingCandidate(pr, p.ID) {
+					phase2Mutated = true
+				}
+				f.say("%s has an unresolved pending worker create on %s sharing candidate %s: run `stet-cloud workers resolve --end`",
+					pr.Handle, marketTitle(pr.Market), p.ID)
+				continue
+			}
+			adopted[key] = true
+			start := p.Created
+			if !pr.Created.IsZero() && (start.IsZero() || start.After(pr.Created)) {
+				start = pr.Created
+			}
+			if start.IsZero() || start.After(now2) {
+				start = now2
+			}
+			gpu := p.Card
+			if gpu == "" {
+				gpu = pr.GPU
+			}
+			host := p.Host
+			if host == "" {
+				host = pr.Host
+			}
+			if p.State == "gone" || p.State == "ended" {
+				statusWord := strings.ToLower(p.Status)
+				if statusWord == "" {
+					statusWord = p.State
+				}
+				if f.o.DryRun {
+					f.say("would end %s: its market already has it %s", pr.Handle, statusWord)
+					continue
+				}
+				endAt := resolveStopTime(start, now2, p.EndedAt)
+				rec := &podRecord{
+					ID: p.ID, Market: p.Market, Handle: pr.Handle, GPU: gpu, Cloud: pr.Cloud, PendingID: pr.ID,
+					Cost: pr.Cost, SpendRate: p.BillablePrice, HasSpendRate: saladInitialHasSpendRate(p),
+					DiskCost: pr.DiskCost, TransferCost: pr.TransferCost,
+					FixedCost: pr.FixedCost, FixedCostEstimated: pr.FixedCostEstimated,
+					PartialCost: !validRate(pr.Cost), Start: start, Alive: endAt, Tracked: true, Gone: true,
+					Why:    "its market already has it " + statusWord,
+					Grades: pr.Grades, Host: host, CPU: pr.CPU, Curators: pr.Curators,
+					For: pr.For, Round: pr.Round, Report: pr.Report,
+				}
+				reconcileRentalRateAt(rec, p, endAt)
+				l.Pods[key] = rec
+				f.preserveOtherPendingCandidateTransfers(l, pr, p.ID, endAt)
+				if rerr := f.retire(l, key, endAt); rerr != nil {
+					if ps := l.PendingSpends[key]; ps != nil && spentSum != nil {
+						spentSum.addRecord(*ps)
+					}
+					f.say("ended %s on %s (its market already has it %s), but retiring to spent.jsonl failed: %v", pr.Handle, marketTitle(p.Market), statusWord, rerr)
+					bookkeepingErr = errors.Join(bookkeepingErr, rerr)
+				} else {
+					if spentSum != nil {
+						spentSum.addRecord(*rec)
+					}
+					delete(l.Pending, id)
+					f.event(p, pr.Handle, "gone", rec.Why)
+					f.say("ended %s: its market already has it %s", pr.Handle, statusWord)
+				}
+				phase2Mutated = true
+				phase2HandledKeys[key] = true
+				affectedHandles[pr.Handle] = true
+				continue
+			}
+			if f.o.DryRun {
+				f.say("would end %s: ended by hand", pr.Handle)
+				continue
+			}
+			alive := now2
+			var stoppedAt, stoppedSeen time.Time
+			if p.State == "stopped" {
+				stoppedAt = resolveStopTime(start, now2, p.StoppedAt)
+				stoppedSeen = now2
+			} else if !p.live() {
+				alive = start
+			}
+			rec := &podRecord{
+				ID: p.ID, Market: p.Market, Handle: pr.Handle, GPU: gpu, Cloud: pr.Cloud, PendingID: pr.ID,
+				Cost: pr.Cost, SpendRate: p.BillablePrice, HasSpendRate: saladInitialHasSpendRate(p),
+				DiskCost: pr.DiskCost, TransferCost: pr.TransferCost,
+				FixedCost: pr.FixedCost, FixedCostEstimated: pr.FixedCostEstimated,
+				PartialCost: !validRate(pr.Cost),
+				Start:       start, Alive: alive, StoppedAt: stoppedAt, StoppedSeen: stoppedSeen, Tracked: true,
+				Stopped: p.State == "stopped", Offline: p.State == "stopped" && p.Offline,
+				Grades: pr.Grades, Host: host, CPU: pr.CPU, Curators: pr.Curators,
+				For: pr.For, Round: pr.Round, Report: pr.Report,
+			}
+			reconcileRentalRateAt(rec, p, now2)
+			l.Pods[key] = rec
+			f.preserveOtherPendingCandidateTransfers(l, pr, p.ID, now2)
+			delete(l.Pending, id)
+			phase2Mutated = true
+			cp := *p
+			if cp.Name == "" {
+				cp.Name = pr.Handle
+			}
+			phase2QueuedKeys[key] = true
+			phase2PendingKeys[key] = true
+			phase2EndingHandles[key] = pr.Handle
+			phase2Endings = append(phase2Endings, Ending{Worker: nil, Rental: &cp, Why: "ended by hand", Forced: true})
+		}
+
+		// 2B. End any additional live/stopped/unknown contracts on answered scan markets that pass
+		// the ordinary fleet ownership check for matchedHandles.
+		byKey := map[string]*Rental{}
+		for _, mName := range scanMarkets {
+			rs, ok := listedByMarket[mName]
+			if !ok {
+				continue
+			}
+			for i := range rs {
+				key := ledgerKey(rs[i].Market, rs[i].ID)
+				if betterRental(byKey[key], &rs[i]) {
+					cp := rs[i]
+					byKey[key] = &cp
+				}
+			}
+		}
+		extraKeys := make([]string, 0, len(byKey))
+		for key := range byKey {
+			extraKeys = append(extraKeys, key)
+		}
+		sort.Strings(extraKeys)
+		for _, key := range extraKeys {
+			p := byKey[key]
+			if p == nil || matchedPodKeySet[key] || phase1HandledKeys[key] || phase2HandledKeys[key] || phase2QueuedKeys[key] {
+				continue
+			}
+			if !p.live() && p.State != "stopped" {
+				continue
+			}
+			if spentSum != nil && spentSum.hasContract(p.Market, p.ID) {
+				continue
+			}
+			h := owner(l, p)
+			if !matchedHandles[h] || !knownHandles[h] {
+				continue
+			}
+			if pendingClaimKeys[key] || terminalMayBelongToPending(p, h, unresolvedPending, pendingClaimKeys) {
+				continue
+			}
+			if f.o.DryRun {
+				f.say("would end %s: ended by hand", h)
+				continue
+			}
+			rec := l.Pods[key]
+			if rec == nil {
+				cost := 0.0
+				if validRate(p.Price) {
+					cost = p.Price
+				}
+				start := p.Created
+				if start.IsZero() {
+					start = now2
+				}
+				replicas := 0
+				if p.live() && p.Replicas > 1 {
+					replicas = p.Replicas
+				}
+				rec = &podRecord{
+					ID: p.ID, Market: p.Market, Handle: h, Host: p.Host, GPU: p.Card, Replicas: replicas,
+					Cost: cost, SpendRate: p.BillablePrice, HasSpendRate: saladInitialHasSpendRate(p),
+					DiskCost: max(0, p.DiskCost), DiskCostUnknown: p.DiskCostUnknown,
+					FixedCost: max(0, p.FixedCost), FixedCostEstimated: p.FixedCostEstimated,
+					PartialCost: p.PartialRate || p.State == "stopped",
+					Start:       start, Alive: now2, Tracked: true, Stopped: p.State == "stopped", Offline: p.State == "stopped" && p.Offline,
+				}
+				l.Pods[key] = rec
+			}
+			reconcileRentalRateAt(rec, p, now2)
+			if p.live() {
+				rec.markLiveAt(now2, p.ResumedAt)
+			} else if p.State == "stopped" {
+				rec.markStoppedStateAt(now2, p.StoppedAt, p.Offline)
+			}
+			cp := *p
+			phase2EndingHandles[key] = h
+			phase2Endings = append(phase2Endings, Ending{Worker: nil, Rental: &cp, Why: "ended by hand", Forced: true})
+		}
+
+		if len(phase2Endings) > 0 {
+			phase2EndErr, phase2WriteErr = f.endWithResults(ctx, targetView, phase2Endings)
+			if !f.o.DryRun {
+				termMarked := false
+				for key := range phase2PendingKeys {
+					if rec := l.Pods[key]; rec != nil && !rec.Terminating {
+						rec.Terminating = true
+						termMarked = true
+					}
+				}
+				if termMarked {
+					phase2WriteErr = errors.Join(phase2WriteErr, f.writeLedger(l))
+				}
+			}
+		} else if phase2Mutated && !f.o.DryRun {
+			phase2WriteErr = f.writeLedger(l)
+		}
+		for key, h := range phase2EndingHandles {
+			if l.Pods[key] == nil && h != "" {
+				affectedHandles[h] = true
+			}
+		}
+	}
+
+	// Phase 3: Release coordinator jobs only for affected handles that have zero surviving
+	// contracts or unresolved pending creates anywhere in the fleet ledger.
+	if !f.o.DryRun && len(affectedHandles) > 0 {
+		finalSpent, _ := f.readSpentSummaryWithPending(l)
+		relHandles := make([]string, 0, len(affectedHandles))
+		for h := range affectedHandles {
+			relHandles = append(relHandles, h)
+		}
+		sort.Strings(relHandles)
+		for _, h := range relHandles {
+			k := keyByHandle[h]
+			if k == nil {
+				continue
+			}
+			if !f.handleHasSurvivingContract(l, finalSpent, h) {
+				f.release(ctx, []*Worker{{Key: k}})
+			}
+		}
+	}
+	return remaining, len(remaining) == 0, errors.Join(phase1EndErr, phase1WriteErr, phase2EndErr, phase2WriteErr, bookkeepingErr)
 }
 
 func cmdDown(ctx context.Context, f *Fleet, force bool, handles []string) error {
@@ -2094,6 +2387,7 @@ func cmdWorkersResolve(ctx context.Context, f *Fleet, end bool, clearIDs ...stri
 					f.say("would clear already-retired pending worker reservation %s", id)
 					continue
 				}
+				f.preserveOtherPendingCandidateTransfers(l, l.Pending[id], "", now)
 				delete(l.Pending, id)
 				changed = true
 				f.say("cleared pending worker reservation %s (already retired in spent.jsonl)", id)
@@ -2249,31 +2543,30 @@ func cmdWorkersResolve(ctx context.Context, f *Fleet, end bool, clearIDs ...stri
 			if host == "" {
 				host = pr.Host
 			}
+			endAt := resolveStopTime(start, now, p.EndedAt)
 			rec := &podRecord{
 				ID: p.ID, Market: p.Market, Handle: pr.Handle, GPU: gpu, Cloud: pr.Cloud, PendingID: pr.ID,
 				Cost: pr.Cost, SpendRate: p.BillablePrice, HasSpendRate: p.Market == "salad" && p.HasBillablePrice && (p.BillableReplicas == 0 || validRate(p.BillablePrice)),
 				DiskCost: pr.DiskCost, TransferCost: pr.TransferCost,
 				FixedCost: pr.FixedCost, FixedCostEstimated: pr.FixedCostEstimated,
-				PartialCost: !validRate(pr.Cost), Start: start, Alive: now, Tracked: true, Gone: true,
+				PartialCost: !validRate(pr.Cost), Start: start, Alive: endAt, Tracked: true, Gone: true,
 				Why:    "its market already has it " + statusWord,
 				Grades: pr.Grades, Host: host, CPU: pr.CPU, Curators: pr.Curators,
 				For: pr.For, Round: pr.Round, Report: pr.Report,
 			}
-			reconcileRentalRateAt(rec, p, now)
-			endAt := resolveStopTime(start, now, p.EndedAt)
+			reconcileRentalRateAt(rec, p, endAt)
 			l.Pods[key] = rec
+			f.preserveOtherPendingCandidateTransfers(l, pr, p.ID, endAt)
 			if rerr := f.retire(l, key, endAt); rerr != nil {
 				if ps := l.PendingSpends[key]; ps != nil {
 					spentSum.addRecord(*ps)
 				}
-				f.preserveOtherPendingCandidateTransfers(l, pr, p.ID, now)
 				changed = true
 				if firstErr == nil {
 					firstErr = rerr
 				}
 				continue
 			}
-			f.preserveOtherPendingCandidateTransfers(l, pr, p.ID, now)
 			delete(l.Pending, id)
 			changed = true
 			f.event(p, pr.Handle, "gone", rec.Why)
@@ -2436,6 +2729,7 @@ func cmdDownRentalMeta(ctx context.Context, f *Fleet, market, id string, meta *R
 					cleared = true
 				}
 				if pendingID != "" && l.Pending[pendingID] != nil {
+					f.preserveOtherPendingCandidateTransfers(l, l.Pending[pendingID], id, f.now())
 					delete(l.Pending, pendingID)
 					cleared = true
 				}
@@ -2517,6 +2811,7 @@ func cmdDownRentalMeta(ctx context.Context, f *Fleet, market, id string, meta *R
 					if !pr.Created.IsZero() && !pr.Created.After(now) && pr.Created.Before(rec.Start) {
 						rec.Start = pr.Created
 					}
+					f.preserveOtherPendingCandidateTransfers(l, pr, id, now)
 					delete(l.Pending, pendingID)
 				}
 			}

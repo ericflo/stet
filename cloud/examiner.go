@@ -184,6 +184,7 @@ type ExaminerInstance struct {
 	TransferCharges       []transferCharge             `json:"transfer_charges,omitempty"`
 	DatedTransfer         map[string]dayTransferCharge `json:"dated_transfer,omitempty"`
 	PartialRate           bool                         `json:"partial_rate,omitempty"`
+	RateConflict          bool                         `json:"rate_conflict,omitempty"`
 	Created               time.Time
 	ObservedLiveAt        time.Time        `json:"observed_live_at,omitempty"`
 	StoppedAt             time.Time        `json:"stopped_at,omitzero"`
@@ -2408,7 +2409,9 @@ func mergeExaminerInstance(prev, cur ExaminerInstance) ExaminerInstance {
 		cur.Created = prev.Created
 	}
 	cur.Price, cur.DiskCost = examinerObservedRate(prev.Price, prev.DiskCost, cur)
-	if cur.PartialRate && !prev.PartialRate && validRate(prev.Price) {
+	if cur.RateConflict {
+		cur.PartialRate = true
+	} else if cur.PartialRate && !prev.PartialRate && validRate(prev.Price) {
 		cur.PartialRate = false
 	}
 	prevTerm := (prev.State == "ended" || prev.State == "gone") && !prev.ObservedLiveAt.IsZero()
