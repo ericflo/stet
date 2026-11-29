@@ -21260,8 +21260,7 @@ func TestReview42(t *testing.T) {
 			// 1. Intermediate "stopping" status with active replicas stays running & scaled (not prematurely retired).
 			gStopping := saladGroup{Name: "w1-stop", DisplayName: "stet-rp-01", Replicas: 2, Priority: "high"}
 			gStopping.CurrentState.Status = "stopping"
-			gStopping.CurrentState.Counts.Running = 1
-			gStopping.CurrentState.Counts.Stopping = 1
+			gStopping.CurrentState.Counts = &saladStatusCounts{Running: 1, Stopping: 1}
 			gStopping.Container.Resources.GPUClasses = []string{clsA}
 			rStop := saladGroupRental(gStopping, byID)
 			if rStop.State != "running" || !rStop.live() || rStop.Replicas != 2 || math.Abs(rStop.Price-0.88) > 0.001 {
@@ -21284,7 +21283,7 @@ func TestReview42(t *testing.T) {
 			//    an existing 1-replica pod with PartialRate=true marks podRecord.PartialCost=true.
 			gMulti := saladGroup{Name: "w1-multi", DisplayName: "stet-rp-01", Replicas: 2, Priority: "high"}
 			gMulti.CurrentState.Status = "running"
-			gMulti.CurrentState.Counts.Running = 2
+			gMulti.CurrentState.Counts = &saladStatusCounts{Running: 2}
 			gMulti.Container.Resources.GPUClasses = []string{clsA, clsMissing}
 			rMulti := saladGroupRental(gMulti, byID)
 			if !rMulti.PartialRate || math.Abs(rMulti.Price-0.88) > 0.001 || rMulti.Replicas != 2 {
@@ -23338,6 +23337,1281 @@ func TestReview43(t *testing.T) {
 			}
 			if isSpendJournalWriteOnly(fmt.Errorf("wrap: %w", errors.Join(jErr, fatalErr))) {
 				t.Fatal("wrapped join containing a fatal error must NOT be treated as spendJournalWriteOnly")
+			}
+		})
+	})
+}
+
+func TestReview44(t *testing.T) {
+	t.Run("p1_1_final_inventory_read_outliving_utc_day_or_capacity", func(t *testing.T) {
+		t.Run("utc_midnight_rollover_during_post_template_lium_read", func(t *testing.T) {
+			home := t.TempDir()
+			t0 := time.Date(2026, 11, 28, 23, 59, 50, 0, time.UTC)
+			clk := newTestClock(t0)
+			k1, _ := newKey("stet-rp-01")
+			k2, _ := newKey("stet-rp-02")
+			op, _ := newKey("op")
+			st := newFakeStet(t)
+			st.workers[k1.Public] = true
+			st.workers[k2.Public] = true
+
+			var mu sync.Mutex
+			tplCreates, tplDeletes, liumRents, liumPodCalls := 0, 0, 0, 0
+			newDayChargeQueries := 0
+			day2Start := time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC)
+
+			vastSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch {
+				case r.Method == "GET" && r.URL.Path == "/api/v1/instances/":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"instances": []map[string]any{
+							{
+								"id": 880, "label": k2.Handle, "gpu_name": "RTX 4090",
+								"actual_status": "destroyed", "cur_state": "destroyed",
+								"dph_total": 0.10, "dph_base": 0.10,
+								"start_date": float64(t0.Add(-5 * time.Minute).Unix()),
+							},
+						},
+						"next_token": nil,
+					})
+				case r.Method == "GET" && r.URL.Path == "/api/v0/charges":
+					sf := r.URL.Query().Get("select_filters")
+					charges := []map[string]any{}
+					if strings.Contains(sf, strconv.FormatInt(day2Start.Unix(), 10)) {
+						newDayChargeQueries++
+						charges = []map[string]any{
+							{
+								"id": 9001, "instance_id": 880, "type": "instance",
+								"day": float64(day2Start.Unix()),
+								"items": []map[string]any{
+									{"type": "bwd", "amount": 2.00},
+								},
+							},
+						}
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"charges": charges})
+				default:
+					w.WriteHeader(404)
+				}
+			}))
+			defer vastSrv.Close()
+
+			liumSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch {
+				case r.Method == "GET" && r.URL.Path == "/executors":
+					_ = json.NewEncoder(w).Encode([]map[string]any{
+						{
+							"id": "exec-1", "machine_name": "NVIDIA RTX 4090", "price_per_gpu": 0.40,
+							"gpu_count": 1, "available_gpu_count": 1, "tier": "secure", "max_cuda_version": 12.4,
+							"specs": map[string]any{
+								"cpu":       map[string]any{"count": 8},
+								"gpu":       map[string]any{"driver": "550.54", "details": []map[string]any{{"name": "NVIDIA RTX 4090", "capacity": 24576}}},
+								"ram":       map[string]any{"total": 32000000},
+								"hard_disk": map[string]any{"free": 100000000},
+							},
+							"location": map[string]any{"country_code": "US"},
+						},
+					})
+				case r.Method == "GET" && r.URL.Path == "/pods":
+					liumPodCalls++
+					// Simulate the post-template inventory read taking 45s across UTC midnight (23:59:50 -> 00:00:35).
+					if tplCreates > 0 && liumPodCalls == 2 {
+						clk.Advance(45 * time.Second)
+					}
+					_ = json.NewEncoder(w).Encode([]any{})
+				case r.Method == "POST" && r.URL.Path == "/templates":
+					tplCreates++
+					_ = json.NewEncoder(w).Encode(map[string]any{"id": fmt.Sprintf("tpl-%d", tplCreates)})
+				case r.Method == "DELETE" && strings.HasPrefix(r.URL.Path, "/templates/"):
+					tplDeletes++
+					w.WriteHeader(204)
+				case r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/executors/"):
+					liumRents++
+					_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "pod_id": "pod-bad"})
+				default:
+					w.WriteHeader(404)
+				}
+			}))
+			defer liumSrv.Close()
+
+			arm := &Arming{Armed: map[string]Armed{"lium": {At: 1}, "vast": {At: 1}}}
+			if err := arm.save(home); err != nil {
+				t.Fatal(err)
+			}
+			vm := newVast(vastSrv.URL, "vast-key")
+			vm.a.sleep = func(context.Context, time.Duration) error { return nil }
+			lm := newLium(liumSrv.URL, "lium-key")
+			lm.a.sleep = func(context.Context, time.Duration) error { return nil }
+			var out bytes.Buffer
+			f := &Fleet{
+				o: &Options{
+					Home: home, Market: "lium", Cloud: "ANY", Disk: 40, Idle: 10,
+					MinGPUMemory: 16, MinCPU: 4, MinRAM: 12, MinCUDA: "12.0",
+					Every: time.Minute, MaxPrice: 2.00, SSHKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI test@stet",
+					Policy: Policy{MaxWorkers: 2, MaxHourly: 5.00, DailyBudget: 1.00, PerWorker: 4, Grace: 15 * time.Minute, Silence: 15 * time.Minute},
+				},
+				st: newStet(st.srv.URL), markets: []Market{vm, lm}, fixed: true, arming: arm,
+				op: op, keys: []*Key{k1, k2}, out: &out, now: clk.Now, lease: 4 * time.Hour,
+			}
+			rented, err := cmdUpRentals(context.Background(), f, 1)
+			if err != nil {
+				t.Fatalf("cmdUpRentals: %v\n%s", err, out.String())
+			}
+			mu.Lock()
+			gotRents, gotNewDay, gotCreates, gotDeletes := liumRents, newDayChargeQueries, tplCreates, tplDeletes
+			mu.Unlock()
+			if gotRents != 0 || len(rented) != 0 {
+				t.Fatalf("midnight-crossing post-template Lium read MUST block paid rent under $1 cap, got rents=%d rented=%d\n%s", gotRents, len(rented), out.String())
+			}
+			if gotNewDay == 0 {
+				t.Fatalf("expected Vast billing read for new UTC day after midnight-crossing read, got 0\n%s", out.String())
+			}
+			if gotCreates > 0 && gotDeletes != gotCreates {
+				t.Fatalf("declined Lium purchase must clean up prepared templates: creates=%d deletes=%d", gotCreates, gotDeletes)
+			}
+		})
+
+		t.Run("vast_worker_appears_during_45s_final_lium_read_under_max_1", func(t *testing.T) {
+			home := t.TempDir()
+			t0 := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+			clk := newTestClock(t0)
+			k1, _ := newKey("stet-rp-01")
+			k2, _ := newKey("stet-rp-02")
+			op, _ := newKey("op")
+			st := newFakeStet(t)
+			st.workers[k1.Public] = true
+			st.workers[k2.Public] = true
+
+			var mu sync.Mutex
+			vastAppeared := false
+			tplCreates, tplDeletes, liumRents, liumPodCalls := 0, 0, 0, 0
+
+			vastSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch {
+				case r.Method == "GET" && r.URL.Path == "/api/v1/instances/":
+					insts := []map[string]any{}
+					if vastAppeared {
+						insts = append(insts, map[string]any{
+							"id": 881, "label": k2.Handle, "gpu_name": "RTX 4090",
+							"actual_status": "running", "cur_state": "running",
+							"dph_total": 0.40, "dph_base": 0.40, "start_date": float64(clk.Now().Unix()),
+						})
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"instances": insts, "next_token": nil})
+				case r.Method == "GET" && r.URL.Path == "/api/v0/charges":
+					_ = json.NewEncoder(w).Encode(map[string]any{"charges": []any{}})
+				default:
+					w.WriteHeader(404)
+				}
+			}))
+			defer vastSrv.Close()
+
+			liumSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch {
+				case r.Method == "GET" && r.URL.Path == "/executors":
+					_ = json.NewEncoder(w).Encode([]map[string]any{
+						{
+							"id": "exec-1", "machine_name": "NVIDIA RTX 4090", "price_per_gpu": 0.40,
+							"gpu_count": 1, "available_gpu_count": 1, "tier": "secure", "max_cuda_version": 12.4,
+							"specs": map[string]any{
+								"cpu":       map[string]any{"count": 8},
+								"gpu":       map[string]any{"driver": "550.54", "details": []map[string]any{{"name": "NVIDIA RTX 4090", "capacity": 24576}}},
+								"ram":       map[string]any{"total": 32000000},
+								"hard_disk": map[string]any{"free": 100000000},
+							},
+							"location": map[string]any{"country_code": "US"},
+						},
+					})
+				case r.Method == "GET" && r.URL.Path == "/pods":
+					liumPodCalls++
+					if tplCreates > 0 && liumPodCalls == 2 {
+						clk.Advance(45 * time.Second)
+						vastAppeared = true
+					}
+					_ = json.NewEncoder(w).Encode([]any{})
+				case r.Method == "POST" && r.URL.Path == "/templates":
+					tplCreates++
+					_ = json.NewEncoder(w).Encode(map[string]any{"id": fmt.Sprintf("tpl-%d", tplCreates)})
+				case r.Method == "DELETE" && strings.HasPrefix(r.URL.Path, "/templates/"):
+					tplDeletes++
+					w.WriteHeader(204)
+				case r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/executors/"):
+					liumRents++
+					_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "pod_id": "pod-bad"})
+				default:
+					w.WriteHeader(404)
+				}
+			}))
+			defer liumSrv.Close()
+
+			arm := &Arming{Armed: map[string]Armed{"lium": {At: 1}, "vast": {At: 1}}}
+			if err := arm.save(home); err != nil {
+				t.Fatal(err)
+			}
+			vm := newVast(vastSrv.URL, "vast-key")
+			vm.a.sleep = func(context.Context, time.Duration) error { return nil }
+			lm := newLium(liumSrv.URL, "lium-key")
+			lm.a.sleep = func(context.Context, time.Duration) error { return nil }
+			var out bytes.Buffer
+			f := &Fleet{
+				o: &Options{
+					Home: home, Market: "lium", Cloud: "ANY", Disk: 40, Idle: 10,
+					MinGPUMemory: 16, MinCPU: 4, MinRAM: 12, MinCUDA: "12.0",
+					Every: time.Minute, MaxPrice: 2.00, SSHKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI test@stet",
+					Policy: Policy{MaxWorkers: 1, MaxHourly: 5.00, DailyBudget: 10.00, PerWorker: 4, Grace: 15 * time.Minute, Silence: 15 * time.Minute},
+				},
+				st: newStet(st.srv.URL), markets: []Market{vm, lm}, fixed: true, arming: arm,
+				op: op, keys: []*Key{k1, k2}, out: &out, now: clk.Now, lease: 4 * time.Hour,
+			}
+			rented, err := cmdUpRentals(context.Background(), f, 1)
+			if err != nil {
+				t.Fatalf("cmdUpRentals: %v\n%s", err, out.String())
+			}
+			mu.Lock()
+			gotRents, gotCreates, gotDeletes := liumRents, tplCreates, tplDeletes
+			mu.Unlock()
+			if gotRents != 0 || len(rented) != 0 {
+				t.Fatalf("Vast worker appearing during 45s final Lium read MUST block second worker under --max 1, got rents=%d rented=%d\n%s", gotRents, len(rented), out.String())
+			}
+			if gotCreates > 0 && gotDeletes != gotCreates {
+				t.Fatalf("declined Lium purchase must clean up prepared templates: creates=%d deletes=%d", gotCreates, gotDeletes)
+			}
+		})
+	})
+
+	t.Run("p1_2_vast_overlapping_merge_rate_and_transfer_isolation", func(t *testing.T) {
+		t.Run("conflicting_top_level_vs_nested_gpuCostPerHour_preserves_higher_rate_and_uncertainty", func(t *testing.T) {
+			home := t.TempDir()
+			t0 := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+			clk := newTestClock(t0)
+			k1, _ := newKey("stet-rp-01")
+			k2, _ := newKey("stet-rp-02")
+			op, _ := newKey("op")
+			st := newFakeStet(t)
+			st.workers[k1.Public] = true
+			st.workers[k2.Public] = true
+			var creates atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == "GET" && r.URL.Path == "/api/v1/instances/":
+					if r.URL.Query().Get("after_token") == "" {
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"instances": []map[string]any{
+								{
+									"id": 882, "label": k1.Handle, "gpu_name": "RTX 4090",
+									"actual_status": "running", "cur_state": "running",
+									"dph_total": 0.05, "dph_base": 0.05, "start_date": float64(t0.Add(-10 * time.Minute).Unix()),
+								},
+							},
+							"instances_found": 1, "total_instances": 2, "next_token": "tok-2",
+						})
+						return
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"instances": []map[string]any{
+							{
+								"id": 882, "label": k1.Handle, "gpu_name": "RTX 4090",
+								"actual_status": "running", "cur_state": "running",
+								"instance": map[string]any{"gpuCostPerHour": 1.20}, "start_date": float64(t0.Add(-10 * time.Minute).Unix()),
+							},
+							{
+								"id": 883, "label": "unrelated-other", "gpu_name": "RTX 4090",
+								"actual_status": "running", "cur_state": "running",
+								"dph_total": 0.30, "start_date": float64(t0.Add(-10 * time.Minute).Unix()),
+							},
+						},
+						"instances_found": 2, "total_instances": 2, "next_token": nil,
+					})
+				case r.Method == "POST" && r.URL.Path == "/api/v0/bundles/":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"offers": []map[string]any{
+							{"id": 1001, "gpu_name": "RTX 4090", "num_gpus": 1, "gpu_ram": 24576, "cpu_cores_effective": 8, "cpu_ram": 32768, "cuda_max_good": 12.4, "dph_total": 0.30, "dph_base": 0.30, "storage_cost": 0.15, "inet_down_cost": 0.01, "verified": true, "reliability2": 0.99},
+						},
+					})
+				case r.Method == "PUT" && strings.HasPrefix(r.URL.Path, "/api/v0/asks/"):
+					creates.Add(1)
+					_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "new_contract": 999})
+				case r.Method == "GET" && r.URL.Path == "/api/v0/charges":
+					_ = json.NewEncoder(w).Encode(map[string]any{"charges": []any{}})
+				default:
+					w.WriteHeader(404)
+				}
+			}))
+			defer srv.Close()
+
+			f, out := newVastFleet(t, home, srv.URL, st, clk.Now, []*Key{k1, k2}, op, 4, 0.80, 10.0)
+			v, err := f.look(context.Background())
+			if err != nil {
+				t.Fatalf("look: %v", err)
+			}
+			if v.Hourly < 1.19 || !v.hourlyUnknown() {
+				t.Fatalf("overlapping $0.05 top-level vs $1.20 gpuCostPerHour must keep >=$1.20 AND mark hourlyUnknown, got hourly=$%.2f unknown=%v", v.Hourly, v.hourlyUnknown())
+			}
+			rented, err := cmdUpRentals(context.Background(), f, 1)
+			if err != nil {
+				t.Fatalf("cmdUpRentals: %v\n%s", err, out.String())
+			}
+			if creates.Load() != 0 || len(rented) != 0 {
+				t.Fatalf("conflicting hourly pricing MUST block purchase under --max-hourly $0.80, got creates=%d rented=%d", creates.Load(), len(rented))
+			}
+		})
+
+		t.Run("overlapping_transfer_quantity_and_unit_price_do_not_cross_multiply", func(t *testing.T) {
+			home := t.TempDir()
+			t0 := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+			clk := newTestClock(t0)
+			k1, _ := newKey("stet-rp-01")
+			k2, _ := newKey("stet-rp-02")
+			op, _ := newKey("op")
+			st := newFakeStet(t)
+			st.workers[k1.Public] = true
+			st.workers[k2.Public] = true
+
+			var mu sync.Mutex
+			consistentMode := false
+			var creates atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				cons := consistentMode
+				mu.Unlock()
+				switch {
+				case r.Method == "GET" && r.URL.Path == "/api/v1/instances/":
+					if cons {
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"instances": []map[string]any{
+								{
+									"id": 884, "label": k1.Handle, "gpu_name": "RTX 4090",
+									"actual_status": "running", "cur_state": "running",
+									"dph_total": 0.05, "dph_base": 0.05,
+									"inet_down_billed": 20.0, "inet_down_cost": 0.05,
+									"start_date": float64(t0.Add(-1 * time.Hour).Unix()),
+								},
+							},
+							"instances_found": 1, "total_instances": 1, "next_token": nil,
+						})
+						return
+					}
+					if r.URL.Query().Get("after_token") == "" {
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"instances": []map[string]any{
+								{
+									"id": 884, "label": k1.Handle, "gpu_name": "RTX 4090",
+									"actual_status": "running", "cur_state": "running",
+									"dph_total": 0.05, "dph_base": 0.05,
+									"inet_down_billed": 5.0, "inet_down_cost": 0.20,
+									"start_date": float64(t0.Add(-1 * time.Hour).Unix()),
+								},
+							},
+							"instances_found": 1, "total_instances": 2, "next_token": "tok-2",
+						})
+						return
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"instances": []map[string]any{
+							{
+								"id": 884, "label": k1.Handle, "gpu_name": "RTX 4090",
+								"actual_status": "running", "cur_state": "running",
+								"dph_total": 0.05, "dph_base": 0.05,
+								"inet_down_billed": 20.0, "inet_down_cost": 0.05,
+								"start_date": float64(t0.Add(-1 * time.Hour).Unix()),
+							},
+							{
+								"id": 885, "label": "unrelated", "gpu_name": "RTX 4090",
+								"actual_status": "running", "cur_state": "running",
+								"dph_total": 0.30, "start_date": float64(t0.Add(-1 * time.Hour).Unix()),
+							},
+						},
+						"instances_found": 2, "total_instances": 2, "next_token": nil,
+					})
+				case r.Method == "POST" && r.URL.Path == "/api/v0/bundles/":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"offers": []map[string]any{
+							{"id": 1002, "gpu_name": "RTX 4090", "num_gpus": 1, "gpu_ram": 24576, "cpu_cores_effective": 8, "cpu_ram": 32768, "cuda_max_good": 12.4, "dph_total": 0.30, "dph_base": 0.30, "storage_cost": 0.15, "inet_down_cost": 0.01, "verified": true, "reliability2": 0.99},
+						},
+					})
+				case r.Method == "PUT" && strings.HasPrefix(r.URL.Path, "/api/v0/asks/"):
+					creates.Add(1)
+					_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "new_contract": 886})
+				case r.Method == "GET" && r.URL.Path == "/api/v0/charges":
+					_ = json.NewEncoder(w).Encode(map[string]any{"charges": []any{}})
+				default:
+					w.WriteHeader(404)
+				}
+			}))
+			defer srv.Close()
+
+			f1, _ := newVastFleet(t, home, srv.URL, st, clk.Now, []*Key{k1, k2}, op, 4, 5.0, 2.0)
+			v1, err := f1.look(context.Background())
+			if err != nil {
+				t.Fatalf("overlapping look: %v", err)
+			}
+			if !v1.hourlyUnknown() {
+				t.Fatalf("conflicting inet_down_cost across overlapping rows must defer purchases during conflict poll")
+			}
+			if v1.Today >= 2.00 {
+				t.Fatalf("5GB*$0.20 vs 20GB*$0.05 must NOT cross-multiply to $4.05, got Today=$%.2f", v1.Today)
+			}
+
+			// Restart with consistent row: must report <$2.00 (no manufactured $4 transfer) and allow purchase under $2 cap!
+			mu.Lock()
+			consistentMode = true
+			mu.Unlock()
+			f2, out2 := newVastFleet(t, home, srv.URL, st, clk.Now, []*Key{k1, k2}, op, 4, 5.0, 2.0)
+			v2, err := f2.look(context.Background())
+			if err != nil {
+				t.Fatalf("restart look: %v", err)
+			}
+			if v2.Today >= 2.00 || v2.hourlyUnknown() {
+				t.Fatalf("after restart with consistent row expected Today < $2.00 and hourlyUnknown=false, got Today=$%.2f unknown=%v", v2.Today, v2.hourlyUnknown())
+			}
+			rented, err := cmdUpRentals(context.Background(), f2, 1)
+			if err != nil {
+				t.Fatalf("cmdUpRentals after restart: %v\n%s", err, out2.String())
+			}
+			if creates.Load() != 1 || len(rented) != 1 {
+				t.Fatalf("expected 1 purchase allowed under $2 cap after consistent restart, got creates=%d rented=%d\n%s", creates.Load(), len(rented), out2.String())
+			}
+		})
+	})
+
+	t.Run("p2_3_later_transfer_charge_for_already_retired_worker", func(t *testing.T) {
+		for _, readonlyFirst := range []bool{false, true} {
+			name := "already_in_spent_jsonl"
+			if readonlyFirst {
+				name = "staged_in_pending_spends"
+			}
+			t.Run(name, func(t *testing.T) {
+				home := t.TempDir()
+				t0 := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+				clk := newTestClock(t0)
+				k1, _ := newKey("stet-rp-01")
+				k2, _ := newKey("stet-rp-02")
+				op, _ := newKey("op")
+				st := newFakeStet(t)
+				st.workers[k1.Public] = true
+				st.workers[k2.Public] = true
+
+				var mu sync.Mutex
+				transferCost := 0.0
+				var creates atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					mu.Lock()
+					tc := transferCost
+					mu.Unlock()
+					switch {
+					case r.Method == "GET" && r.URL.Path == "/api/v1/instances/":
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"instances": []map[string]any{
+								{
+									"id": 771, "label": k1.Handle, "gpu_name": "RTX 4090",
+									"actual_status": "destroyed", "cur_state": "destroyed",
+									"dph_total": 0.05, "dph_base": 0.05, "transfer_cost": tc,
+									"start_date": float64(t0.Add(-1 * time.Hour).Unix()),
+								},
+							},
+							"next_token": nil,
+						})
+					case r.Method == "POST" && r.URL.Path == "/api/v0/bundles/":
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"offers": []map[string]any{
+								{"id": 1003, "gpu_name": "RTX 4090", "num_gpus": 1, "gpu_ram": 24576, "cpu_cores_effective": 8, "cpu_ram": 32768, "cuda_max_good": 12.4, "dph_total": 0.30, "dph_base": 0.30, "storage_cost": 0.15, "inet_down_cost": 0.01, "verified": true, "reliability2": 0.99},
+							},
+						})
+					case r.Method == "PUT" && strings.HasPrefix(r.URL.Path, "/api/v0/asks/"):
+						creates.Add(1)
+						_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "new_contract": 999})
+					case r.Method == "GET" && r.URL.Path == "/api/v0/charges":
+						_ = json.NewEncoder(w).Encode(map[string]any{"charges": []any{}})
+					default:
+						w.WriteHeader(404)
+					}
+				}))
+				defer srv.Close()
+
+				f1, _ := newVastFleet(t, home, srv.URL, st, clk.Now, []*Key{k1, k2}, op, 4, 5.0, 1.0)
+				spentPath := filepath.Join(home, "spent.jsonl")
+				if readonlyFirst {
+					if err := os.WriteFile(spentPath, nil, 0o400); err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = os.Chmod(spentPath, 0o600) })
+					if _, err := f1.look(context.Background()); err == nil {
+						t.Fatal("expected spent.jsonl write error on initial read-only look")
+					}
+				} else {
+					if _, err := f1.look(context.Background()); err != nil {
+						t.Fatalf("initial look: %v", err)
+					}
+				}
+
+				// Advance 30m and report delayed transfer_cost=2.00 for already-retired 771.
+				clk.Advance(30 * time.Minute)
+				mu.Lock()
+				transferCost = 2.00
+				mu.Unlock()
+				if readonlyFirst {
+					if _, err := f1.look(context.Background()); err == nil {
+						t.Fatal("expected spent.jsonl write error while still read-only")
+					}
+					if err := os.Chmod(spentPath, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					if _, err := f1.look(context.Background()); err != nil {
+						t.Fatalf("second look with transfer_cost=2: %v", err)
+					}
+				}
+
+				// Restart fresh controller: must retain 1 terminal row with original End=t0, report ~$2.05, and block purchase under $1 cap!
+				f2, out2 := newVastFleet(t, home, srv.URL, st, clk.Now, []*Key{k1, k2}, op, 4, 5.0, 1.0)
+				v2, err := f2.look(context.Background())
+				if err != nil {
+					t.Fatalf("restart look: %v", err)
+				}
+				if math.Abs(v2.Today-2.05) > 0.02 {
+					t.Fatalf("expected ~$2.05 including delayed $2 transfer, got $%.4f", v2.Today)
+				}
+				sum, serr := f2.readSpentSummary()
+				if serr != nil || len(sum.records) != 1 || !sum.records[0].End.Equal(t0) {
+					t.Fatalf("must retain exactly 1 terminal row with original End=%v, got err=%v count=%d records=%+v", t0, serr, len(sum.records), sum.records)
+				}
+				rented, err := cmdUpRentals(context.Background(), f2, 1)
+				if err != nil && !strings.Contains(err.Error(), "daily budget") {
+					t.Fatalf("cmdUpRentals unexpected err: %v\n%s", err, out2.String())
+				}
+				if creates.Load() != 0 || len(rented) != 0 {
+					t.Fatalf("delayed $2 transfer on retired worker MUST block purchase under $1 cap, got creates=%d rented=%d", creates.Load(), len(rented))
+				}
+			})
+		}
+	})
+
+	t.Run("p2_4_ambiguous_pending_create_attributes_managed_invoice", func(t *testing.T) {
+		for _, secondUnrelated := range []bool{false, true} {
+			name := "two_managed_candidates_keep_pending_and_attribute_invoice"
+			if secondUnrelated {
+				name = "control_second_unrelated_retires_771"
+			}
+			t.Run(name, func(t *testing.T) {
+				home := t.TempDir()
+				t0 := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+				clk := newTestClock(t0)
+				k1, _ := newKey("stet-rp-01")
+				k2, _ := newKey("stet-rp-02")
+				op, _ := newKey("op")
+				st := newFakeStet(t)
+				st.workers[k1.Public] = true
+				st.workers[k2.Public] = true
+
+				secondLabel := k1.Handle
+				if secondUnrelated {
+					secondLabel = "unrelated-account-worker"
+				}
+				var mu sync.Mutex
+				phase := 0
+				creates := 0
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					mu.Lock()
+					p := phase
+					mu.Unlock()
+					switch {
+					case r.Method == "GET" && r.URL.Path == "/api/v1/instances/":
+						insts := []map[string]any{}
+						if p >= 1 {
+							insts = append(insts,
+								map[string]any{
+									"id": 771, "label": k1.Handle, "gpu_name": "RTX 4090",
+									"actual_status": "destroyed", "cur_state": "destroyed",
+									"dph_total": 0.40, "start_date": float64(t0.Add(10 * time.Second).Unix()),
+								},
+								map[string]any{
+									"id": 772, "label": secondLabel, "gpu_name": "RTX 4090",
+									"actual_status": "destroyed", "cur_state": "destroyed",
+									"dph_total": 0.40, "start_date": float64(t0.Add(15 * time.Second).Unix()),
+								},
+							)
+						}
+						_ = json.NewEncoder(w).Encode(map[string]any{"instances": insts, "next_token": nil})
+					case r.Method == "GET" && r.URL.Path == "/api/v0/charges":
+						charges := []map[string]any{}
+						if p >= 1 {
+							charges = append(charges, map[string]any{
+								"id": 9101, "instance_id": 771, "type": "instance",
+								"day":   float64(startOfDay(t0).Unix()),
+								"items": []map[string]any{{"type": "bwd", "amount": 2.00}},
+							})
+						}
+						_ = json.NewEncoder(w).Encode(map[string]any{"charges": charges})
+					case r.Method == "POST" && r.URL.Path == "/api/v0/bundles/":
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"offers": []map[string]any{
+								{"id": 1004, "gpu_name": "RTX 4090", "num_gpus": 1, "gpu_ram": 24576, "cpu_cores_effective": 8, "cpu_ram": 32768, "cuda_max_good": 12.4, "dph_total": 0.30, "dph_base": 0.30, "storage_cost": 0.15, "inet_down_cost": 0.001, "verified": true, "reliability2": 0.99},
+							},
+						})
+					case r.Method == "PUT" && strings.HasPrefix(r.URL.Path, "/api/v0/asks/"):
+						mu.Lock()
+						creates++
+						c := creates
+						mu.Unlock()
+						if c == 1 {
+							w.WriteHeader(503)
+							_, _ = w.Write([]byte(`{"error":"upstream 503"}`))
+							return
+						}
+						_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "new_contract": 999})
+					default:
+						w.WriteHeader(404)
+					}
+				}))
+				defer srv.Close()
+
+				// 1. Initial up 1 receives 503 and persists pending reservation.
+				f1, _ := newVastFleet(t, home, srv.URL, st, clk.Now, []*Key{k1, k2}, op, 4, 5.0, 1.0)
+				if _, err := cmdUpRentals(context.Background(), f1, 1); err == nil {
+					t.Fatal("expected 503 uncertain create error")
+				}
+
+				// 2. Restart when 771 + 772 appear and /api/v0/charges bills $2 on 771.
+				clk.Advance(30 * time.Second)
+				mu.Lock()
+				phase = 1
+				mu.Unlock()
+				f2, out2 := newVastFleet(t, home, srv.URL, st, clk.Now, []*Key{k1, k2}, op, 4, 5.0, 1.0)
+				v2, err := f2.look(context.Background())
+				if err != nil {
+					t.Fatalf("look after restart: %v", err)
+				}
+				if !secondUnrelated && len(v2.Ledger.Pending) != 1 {
+					t.Fatalf("ambiguous pending create must stay unresolved, got %d pending", len(v2.Ledger.Pending))
+				}
+				if v2.Today < 2.00 {
+					t.Fatalf("expected $2 invoice for 771 to be attributed, got Today=$%.4f", v2.Today)
+				}
+				rented, err := cmdUpRentals(context.Background(), f2, 1)
+				if err != nil && !strings.Contains(err.Error(), "daily budget") {
+					t.Fatalf("cmdUpRentals unexpected err: %v\n%s", err, out2.String())
+				}
+				mu.Lock()
+				gotCreates := creates
+				mu.Unlock()
+				if gotCreates != 1 || len(rented) != 0 {
+					t.Fatalf("must NOT buy another worker under $1 cap with $2 invoice on 771, got creates=%d rented=%d\n%s", gotCreates, len(rented), out2.String())
+				}
+			})
+		}
+	})
+
+	t.Run("p2_5_forced_named_down_skips_unrelated_markets_and_coordinator_work", func(t *testing.T) {
+		t.Run("unrelated_lium_429_does_not_delay_forced_vast_delete", func(t *testing.T) {
+			home := t.TempDir()
+			t0 := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+			clk := newTestClock(t0)
+			k1, _ := newKey("stet-rp-01")
+			op, _ := newKey("op")
+			st := newFakeStet(t)
+			st.workers[k1.Public] = true
+
+			var liumCalls atomic.Int32
+			var liumSlept atomic.Int64
+			var vastDeletes atomic.Int32
+			vastSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == "GET" && r.URL.Path == "/api/v1/instances/":
+					insts := []map[string]any{}
+					if vastDeletes.Load() == 0 {
+						insts = append(insts, map[string]any{
+							"id": 910, "label": k1.Handle, "gpu_name": "RTX 4090",
+							"actual_status": "running", "cur_state": "running",
+							"dph_total": 0.40, "start_date": float64(t0.Add(-10 * time.Minute).Unix()),
+						})
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"instances": insts, "next_token": nil})
+				case r.Method == "DELETE" && r.URL.Path == "/api/v0/instances/910/":
+					vastDeletes.Add(1)
+					_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+				default:
+					w.WriteHeader(404)
+				}
+			}))
+			defer vastSrv.Close()
+
+			liumSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				liumCalls.Add(1)
+				w.Header().Set("Retry-After", "90")
+				w.WriteHeader(429)
+				_, _ = w.Write([]byte(`{"detail":"rate limited"}`))
+			}))
+			defer liumSrv.Close()
+
+			f, out := newVastFleet(t, home, vastSrv.URL, st, clk.Now, []*Key{k1}, op, 2, 5.0, 10.0)
+			lm := newLium(liumSrv.URL, "lium-key")
+			lm.a.sleep = func(_ context.Context, d time.Duration) error {
+				liumSlept.Add(int64(d))
+				return nil
+			}
+			f.markets = append(f.markets, lm)
+			if err := f.writeLedger(&ledger{
+				Pods: map[string]*podRecord{
+					"vast:910": {ID: "910", Market: "vast", Handle: k1.Handle, GPU: "RTX 4090", Cost: 0.40, Start: t0.Add(-10 * time.Minute), Alive: t0, Tracked: true},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := cmdDown(context.Background(), f, true, []string{k1.Handle}); err != nil {
+				t.Fatalf("cmdDown --force %s: %v\n%s", k1.Handle, err, out.String())
+			}
+			if vastDeletes.Load() != 1 || liumCalls.Load() != 0 || liumSlept.Load() != 0 {
+				t.Fatalf("expected immediate Vast DELETE with 0 Lium calls/sleeps, got vastDeletes=%d liumCalls=%d liumSlept=%v\n%s",
+					vastDeletes.Load(), liumCalls.Load(), time.Duration(liumSlept.Load()), out.String())
+			}
+		})
+
+		t.Run("stet_coordinator_503_still_deletes_vast_worker_and_reports_separately", func(t *testing.T) {
+			home := t.TempDir()
+			t0 := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+			clk := newTestClock(t0)
+			k1, _ := newKey("stet-rp-01")
+			op, _ := newKey("op")
+
+			var workCalls atomic.Int32
+			var vastDeletes atomic.Int32
+			brokenStet := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/v1/admin/work" {
+					workCalls.Add(1)
+				}
+				w.WriteHeader(503)
+				_, _ = w.Write([]byte(`{"error":"coordinator unavailable"}`))
+			}))
+			defer brokenStet.Close()
+
+			vastSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == "GET" && r.URL.Path == "/api/v1/instances/":
+					insts := []map[string]any{}
+					if vastDeletes.Load() == 0 {
+						insts = append(insts, map[string]any{
+							"id": 911, "label": k1.Handle, "gpu_name": "RTX 4090",
+							"actual_status": "running", "cur_state": "running",
+							"dph_total": 0.40, "start_date": float64(t0.Add(-10 * time.Minute).Unix()),
+						})
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"instances": insts, "next_token": nil})
+				case r.Method == "DELETE" && r.URL.Path == "/api/v0/instances/911/":
+					vastDeletes.Add(1)
+					_ = json.NewEncoder(w).Encode(map[string]any{"success": true})
+				default:
+					w.WriteHeader(404)
+				}
+			}))
+			defer vastSrv.Close()
+
+			st := newFakeStet(t)
+			f, out := newVastFleet(t, home, vastSrv.URL, st, clk.Now, []*Key{k1}, op, 2, 5.0, 10.0)
+			f.st = newStet(brokenStet.URL)
+			if err := f.writeLedger(&ledger{
+				Pods: map[string]*podRecord{
+					"vast:911": {ID: "911", Market: "vast", Handle: k1.Handle, GPU: "RTX 4090", Cost: 0.40, Start: t0.Add(-10 * time.Minute), Alive: t0, Tracked: true},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := cmdDown(context.Background(), f, true, []string{k1.Handle}); err != nil {
+				t.Fatalf("cmdDown --force with 503 coordinator: %v\n%s", err, out.String())
+			}
+			if vastDeletes.Load() != 1 || workCalls.Load() != 0 {
+				t.Fatalf("expected immediate Vast DELETE without /work call, got vastDeletes=%d workCalls=%d\n%s", vastDeletes.Load(), workCalls.Load(), out.String())
+			}
+			outStr := out.String()
+			if !strings.Contains(outStr, "ended "+k1.Handle) || !strings.Contains(outStr, "503") {
+				t.Fatalf("output must confirm billing stopped AND report coordinator 503 separately, got:\n%s", outStr)
+			}
+		})
+	})
+
+	t.Run("p2_6_salad_allocating_and_creating_do_not_accrue_spend", func(t *testing.T) {
+		clsA := "11111111-1111-1111-1111-111111111111"
+		t0 := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
+
+		t.Run("one_running_two_creating_reserves_3_slots_1_32_hourly_accrues_0_44_and_allows_create_under_1_cap", func(t *testing.T) {
+			home := t.TempDir()
+			clk := newTestClock(t0)
+			k1, _ := newKey("stet-rp-01")
+			k2, _ := newKey("stet-rp-02")
+			op, _ := newKey("op")
+			st := newFakeStet(t)
+			st.workers[k1.Public] = true
+			st.workers[k2.Public] = true
+			var creates atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/gpu-classes"):
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"items": []map[string]any{
+							{"id": clsA, "name": "RTX 4090 (24 GB)", "gpu_class_type": "community", "prices": []map[string]any{{"priority": "high", "price": "0.44"}}},
+						},
+					})
+				case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/availability/sce-gpu-availability"):
+					_ = json.NewEncoder(w).Encode(map[string]any{"available_gpu_high": 4})
+				case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/containers"):
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"items": []map[string]any{
+							{
+								"id": "cg-1", "name": k1.Handle + "-grp1", "display_name": k1.Handle,
+								"replicas": 3, "priority": "high", "create_time": t0.Format(time.RFC3339),
+								"current_state": map[string]any{
+									"status": "running",
+									"instance_status_counts": map[string]any{
+										"allocating_count": 0, "creating_count": 2, "running_count": 1, "stopping_count": 0,
+									},
+								},
+								"container": map[string]any{"resources": map[string]any{"gpu_classes": []string{clsA}}},
+							},
+						},
+					})
+				case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/containers"):
+					creates.Add(1)
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"id": "cg-2", "name": k2.Handle + "-grp2", "display_name": k2.Handle,
+						"replicas": 1, "priority": "high", "current_state": map[string]any{"status": "pending"},
+					})
+				default:
+					w.WriteHeader(404)
+				}
+			}))
+			defer srv.Close()
+
+			arm := &Arming{Armed: map[string]Armed{"salad": {At: 1}}}
+			if err := arm.save(home); err != nil {
+				t.Fatal(err)
+			}
+			sm := newSalad(srv.URL, "org", "proj", "key")
+			var out bytes.Buffer
+			f := &Fleet{
+				o: &Options{
+					Home: home, Market: "salad", Cloud: "ANY", Disk: 40, Idle: 10,
+					MinGPUMemory: 16, MinCPU: 4, MinRAM: 12, MinCUDA: "12.0",
+					Every: time.Minute, MaxPrice: 2.00,
+					Policy: Policy{MaxWorkers: 5, MaxHourly: 5.00, DailyBudget: 1.00, PerWorker: 4, Grace: 15 * time.Minute, Silence: 15 * time.Minute},
+				},
+				st: newStet(st.srv.URL), markets: []Market{sm}, fixed: true, arming: arm,
+				op: op, keys: []*Key{k1, k2}, out: &out, now: clk.Now, lease: 4 * time.Hour,
+			}
+			if _, err := f.look(context.Background()); err != nil {
+				t.Fatalf("t0 look: %v", err)
+			}
+			clk.Advance(1 * time.Hour)
+			v, err := f.look(context.Background())
+			if err != nil {
+				t.Fatalf("t0+1h look: %v", err)
+			}
+			if v.liveWorkerCount() != 3 || math.Abs(v.Hourly-1.32) > 0.005 {
+				t.Fatalf("admission must reserve 3 slots and $1.32/h prospective hourly, got live=%d hourly=$%.2f", v.liveWorkerCount(), v.Hourly)
+			}
+			if math.Abs(v.Today-0.44) > 0.005 {
+				t.Fatalf("1 running + 2 creating for 1h must accrue $0.44 (not $1.32), got Today=$%.4f", v.Today)
+			}
+			rented, err := cmdUpRentals(context.Background(), f, 1)
+			if err != nil {
+				t.Fatalf("cmdUpRentals: %v\n%s", err, out.String())
+			}
+			if creates.Load() != 1 || len(rented) != 1 {
+				t.Fatalf("expected new worker allowed under $1 daily cap with $0.44 accrued, got creates=%d rented=%d\n%s", creates.Load(), len(rented), out.String())
+			}
+		})
+
+		t.Run("all_allocating_accrues_zero_then_transitions_cleanly_to_1_and_3_running", func(t *testing.T) {
+			home := t.TempDir()
+			clk := newTestClock(t0)
+			k1, _ := newKey("stet-rp-01")
+			op, _ := newKey("op")
+			st := newFakeStet(t)
+			st.workers[k1.Public] = true
+
+			var mu sync.Mutex
+			allocating, running := 3, 0
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				al, rn := allocating, running
+				mu.Unlock()
+				switch {
+				case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/gpu-classes"):
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"items": []map[string]any{
+							{"id": clsA, "name": "RTX 4090 (24 GB)", "gpu_class_type": "community", "prices": []map[string]any{{"priority": "high", "price": "0.44"}}},
+						},
+					})
+				case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/availability/sce-gpu-availability"):
+					_ = json.NewEncoder(w).Encode(map[string]any{"available_gpu_high": 4})
+				case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/containers"):
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"items": []map[string]any{
+							{
+								"id": "cg-alloc", "name": k1.Handle + "-alloc", "display_name": k1.Handle,
+								"replicas": 3, "priority": "high", "create_time": t0.Format(time.RFC3339),
+								"current_state": map[string]any{
+									"status": "running",
+									"instance_status_counts": map[string]any{
+										"allocating_count": al, "creating_count": 0, "running_count": rn, "stopping_count": 0,
+									},
+								},
+								"container": map[string]any{"resources": map[string]any{"gpu_classes": []string{clsA}}},
+							},
+						},
+					})
+				default:
+					w.WriteHeader(404)
+				}
+			}))
+			defer srv.Close()
+
+			arm := &Arming{Armed: map[string]Armed{"salad": {At: 1}}}
+			if err := arm.save(home); err != nil {
+				t.Fatal(err)
+			}
+			sm := newSalad(srv.URL, "org", "proj", "key")
+			var out bytes.Buffer
+			f := &Fleet{
+				o: &Options{
+					Home: home, Market: "salad", Cloud: "ANY", Disk: 40, Idle: 10,
+					MinGPUMemory: 16, MinCPU: 4, MinRAM: 12, MinCUDA: "12.0",
+					Every: time.Minute, MaxPrice: 2.00,
+					Policy: Policy{MaxWorkers: 5, MaxHourly: 5.00, DailyBudget: 10.00, PerWorker: 4, Grace: 15 * time.Minute, Silence: 15 * time.Minute},
+				},
+				st: newStet(st.srv.URL), markets: []Market{sm}, fixed: true, arming: arm,
+				op: op, keys: []*Key{k1}, out: &out, now: clk.Now, lease: 4 * time.Hour,
+			}
+			// Hour 1: all 3 allocating -> $0.00 spent while still reserving 3 slots & $1.32/h.
+			if _, err := f.look(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			clk.Advance(1 * time.Hour)
+			v1, err := f.look(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if v1.liveWorkerCount() != 3 || math.Abs(v1.Hourly-1.32) > 0.005 || v1.Today > 0.001 {
+				t.Fatalf("3 allocating for 1h must reserve 3/$1.32 and accrue $0.00, got live=%d hourly=$%.2f Today=$%.4f", v1.liveWorkerCount(), v1.Hourly, v1.Today)
+			}
+			// Transition to all 3 running at t0+1h -> instantaneous spend still $0.00, after 1h -> $1.32!
+			mu.Lock()
+			allocating, running = 0, 3
+			mu.Unlock()
+			v2, err := f.look(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if v2.Today > 0.001 {
+				t.Fatalf("transition from 0 to 3 running must NOT retroactively bill prior allocating hour, got Today=$%.4f", v2.Today)
+			}
+			clk.Advance(1 * time.Hour)
+			v3, err := f.look(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if math.Abs(v3.Today-1.32) > 0.005 {
+				t.Fatalf("3 running for 1h after 1h allocating must accrue exactly $1.32, got Today=$%.4f", v3.Today)
+			}
+		})
+	})
+
+	t.Run("p3_7_declined_lium_purchase_deletes_prepared_template_and_preserves_on_uncertain_rent", func(t *testing.T) {
+		t.Run("three_declined_attempts_delete_all_three_templates", func(t *testing.T) {
+			home := t.TempDir()
+			t0 := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+			clk := newTestClock(t0)
+			k1, _ := newKey("stet-rp-01")
+			k2, _ := newKey("stet-rp-02")
+			op, _ := newKey("op")
+			st := newFakeStet(t)
+			st.workers[k1.Public] = true
+			st.workers[k2.Public] = true
+
+			var mu sync.Mutex
+			tplCreates, tplDeletes, rentCalls := 0, 0, 0
+			podAppeared := false
+			deletedIDs := map[string]bool{}
+			liumSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch {
+				case r.Method == "GET" && r.URL.Path == "/executors":
+					_ = json.NewEncoder(w).Encode([]map[string]any{
+						{
+							"id": "exec-1", "machine_name": "NVIDIA RTX 4090", "price_per_gpu": 0.40,
+							"gpu_count": 1, "available_gpu_count": 1, "tier": "secure", "max_cuda_version": 12.4,
+							"specs": map[string]any{
+								"cpu":       map[string]any{"count": 8},
+								"gpu":       map[string]any{"driver": "550.54", "details": []map[string]any{{"name": "NVIDIA RTX 4090", "capacity": 24576}}},
+								"ram":       map[string]any{"total": 32000000},
+								"hard_disk": map[string]any{"free": 100000000},
+							},
+							"location": map[string]any{"country_code": "US"},
+						},
+					})
+				case r.Method == "GET" && r.URL.Path == "/pods":
+					pods := []map[string]any{}
+					if podAppeared {
+						pods = append(pods, map[string]any{
+							"id": "pod-other", "pod_name": k2.Handle, "gpu_name": "RTX 4090",
+							"status": "RUNNING", "price": 0.40, "created_at": clk.Now().Format(time.RFC3339),
+						})
+					}
+					_ = json.NewEncoder(w).Encode(pods)
+				case r.Method == "POST" && r.URL.Path == "/templates":
+					tplCreates++
+					podAppeared = true
+					_ = json.NewEncoder(w).Encode(map[string]any{"id": fmt.Sprintf("tpl-%d", tplCreates)})
+				case r.Method == "DELETE" && strings.HasPrefix(r.URL.Path, "/templates/"):
+					tplDeletes++
+					deletedIDs[strings.TrimPrefix(r.URL.Path, "/templates/")] = true
+					w.WriteHeader(204)
+				case r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/executors/"):
+					rentCalls++
+					_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "pod_id": "pod-bad"})
+				default:
+					w.WriteHeader(404)
+				}
+			}))
+			defer liumSrv.Close()
+
+			arm := &Arming{Armed: map[string]Armed{"lium": {At: 1}}}
+			if err := arm.save(home); err != nil {
+				t.Fatal(err)
+			}
+			for attempt := 0; attempt < 3; attempt++ {
+				mu.Lock()
+				podAppeared = false
+				mu.Unlock()
+				// Clear fleet ledger between fresh command invocations so each attempt sees 0 pods initially.
+				_ = os.Remove(filepath.Join(home, "fleet.json"))
+				_ = os.Remove(filepath.Join(home, "spent.jsonl"))
+				lm := newLium(liumSrv.URL, "lium-key")
+				lm.a.sleep = func(context.Context, time.Duration) error { return nil }
+				var out bytes.Buffer
+				f := &Fleet{
+					o: &Options{
+						Home: home, Market: "lium", Cloud: "ANY", Disk: 40, Idle: 10,
+						MinGPUMemory: 16, MinCPU: 4, MinRAM: 12, MinCUDA: "12.0",
+						Every: time.Minute, MaxPrice: 2.00, SSHKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI test@stet",
+						Policy: Policy{MaxWorkers: 1, MaxHourly: 5.00, DailyBudget: 10.00, PerWorker: 4, Grace: 15 * time.Minute, Silence: 15 * time.Minute},
+					},
+					st: newStet(st.srv.URL), markets: []Market{lm}, fixed: true, arming: arm,
+					op: op, keys: []*Key{k1, k2}, out: &out, now: clk.Now, lease: 4 * time.Hour,
+				}
+				rented, err := cmdUpRentals(context.Background(), f, 1)
+				if err != nil || len(rented) != 0 {
+					t.Fatalf("attempt %d: expected deferred purchase, got rented=%d err=%v\n%s", attempt+1, len(rented), err, out.String())
+				}
+			}
+			mu.Lock()
+			gotC, gotD, gotR := tplCreates, tplDeletes, rentCalls
+			mu.Unlock()
+			if gotC != 3 || gotR != 0 || gotD != 3 {
+				t.Fatalf("3 declined Lium purchases must create 3 templates, issue 0 rents, and delete all 3 templates: creates=%d rents=%d deletes=%d", gotC, gotR, gotD)
+			}
+		})
+
+		t.Run("uncertain_sent_rent_preserves_prepared_template", func(t *testing.T) {
+			home := t.TempDir()
+			t0 := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+			clk := newTestClock(t0)
+			k1, _ := newKey("stet-rp-01")
+			op, _ := newKey("op")
+			st := newFakeStet(t)
+			st.workers[k1.Public] = true
+
+			var mu sync.Mutex
+			tplCreates, tplDeletes, rentCalls := 0, 0, 0
+			liumSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch {
+				case r.Method == "GET" && r.URL.Path == "/executors":
+					_ = json.NewEncoder(w).Encode([]map[string]any{
+						{
+							"id": "exec-1", "machine_name": "NVIDIA RTX 4090", "price_per_gpu": 0.40,
+							"gpu_count": 1, "available_gpu_count": 1, "tier": "secure", "max_cuda_version": 12.4,
+							"specs": map[string]any{
+								"cpu":       map[string]any{"count": 8},
+								"gpu":       map[string]any{"driver": "550.54", "details": []map[string]any{{"name": "NVIDIA RTX 4090", "capacity": 24576}}},
+								"ram":       map[string]any{"total": 32000000},
+								"hard_disk": map[string]any{"free": 100000000},
+							},
+							"location": map[string]any{"country_code": "US"},
+						},
+					})
+				case r.Method == "GET" && r.URL.Path == "/pods":
+					_ = json.NewEncoder(w).Encode([]any{})
+				case r.Method == "POST" && r.URL.Path == "/templates":
+					tplCreates++
+					_ = json.NewEncoder(w).Encode(map[string]any{"id": "tpl-uncertain"})
+				case r.Method == "DELETE" && strings.HasPrefix(r.URL.Path, "/templates/"):
+					tplDeletes++
+					w.WriteHeader(204)
+				case r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/executors/"):
+					rentCalls++
+					w.WriteHeader(500)
+					_, _ = w.Write([]byte(`{"detail":"uncertain 500"}`))
+				default:
+					w.WriteHeader(404)
+				}
+			}))
+			defer liumSrv.Close()
+
+			arm := &Arming{Armed: map[string]Armed{"lium": {At: 1}}}
+			if err := arm.save(home); err != nil {
+				t.Fatal(err)
+			}
+			lm := newLium(liumSrv.URL, "lium-key")
+			lm.a.sleep = func(context.Context, time.Duration) error { return nil }
+			var out bytes.Buffer
+			f := &Fleet{
+				o: &Options{
+					Home: home, Market: "lium", Cloud: "ANY", Disk: 40, Idle: 10,
+					MinGPUMemory: 16, MinCPU: 4, MinRAM: 12, MinCUDA: "12.0",
+					Every: time.Minute, MaxPrice: 2.00, SSHKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI test@stet",
+					Policy: Policy{MaxWorkers: 1, MaxHourly: 5.00, DailyBudget: 10.00, PerWorker: 4, Grace: 15 * time.Minute, Silence: 15 * time.Minute},
+				},
+				st: newStet(st.srv.URL), markets: []Market{lm}, fixed: true, arming: arm,
+				op: op, keys: []*Key{k1}, out: &out, now: clk.Now, lease: 4 * time.Hour,
+			}
+			if _, err := cmdUpRentals(context.Background(), f, 1); err == nil {
+				t.Fatal("expected uncertain rent error on 500")
+			}
+			mu.Lock()
+			gotC, gotD, gotR := tplCreates, tplDeletes, rentCalls
+			mu.Unlock()
+			if gotC != 1 || gotR != 1 || gotD != 0 {
+				t.Fatalf("uncertain sent rent MUST preserve prepared template: creates=%d rents=%d deletes=%d", gotC, gotR, gotD)
+			}
+		})
+	})
+
+	t.Run("gate4_pass1_regressions", func(t *testing.T) {
+		t.Run("p1_1_recordedRental_does_not_zero_running_salad_spend_rate", func(t *testing.T) {
+			t0 := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
+			rec := &podRecord{
+				ID: "cg-1", Market: "salad", Handle: "stet-rp-01", GPU: "RTX 4090",
+				Replicas: 3, Cost: 1.32, SpendRate: 0.44, HasSpendRate: true,
+				Start: t0, Alive: t0.Add(30 * time.Minute), Tracked: true,
+			}
+			rr := recordedRental(rec, "as recorded")
+			reconcileRentalRateAt(rec, &rr, t0.Add(time.Hour))
+			if !rec.HasSpendRate || math.Abs(rec.SpendRate-0.44) > 1e-6 {
+				t.Fatalf("reconciling recordedRental must preserve running Salad SpendRate=$0.44, got HasSpendRate=%v SpendRate=%.4f", rec.HasSpendRate, rec.SpendRate)
+			}
+		})
+
+		t.Run("p2_2_unpriced_running_salad_group_not_frozen_zero_billed", func(t *testing.T) {
+			t0 := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
+			clsA := "11111111-1111-1111-1111-111111111111"
+			g := saladGroup{Name: "cg-unpriced", DisplayName: "stet-rp-01", Replicas: 2, Priority: "high", CreateTime: t0}
+			g.CurrentState.Status = "running"
+			g.CurrentState.Counts = &saladStatusCounts{Running: 1, Creating: 1}
+			g.Container.Resources.GPUClasses = []string{clsA}
+			rUnpriced := saladGroupRental(g, map[string]saladClass{})
+			if rUnpriced.HasBillablePrice {
+				t.Fatalf("running unpriced Salad group must NOT set HasBillablePrice=true (would freeze $0 ZeroBilled), got %+v", rUnpriced)
+			}
+			rec := &podRecord{
+				ID: rUnpriced.ID, Market: "salad", Handle: "stet-rp-01", Replicas: 2,
+				Cost: 0, SpendRate: rUnpriced.BillablePrice, HasSpendRate: saladInitialHasSpendRate(&rUnpriced),
+				Start: t0, Alive: t0, Tracked: true, PartialCost: true,
+			}
+			reconcileRentalRateAt(rec, &rUnpriced, t0)
+			// 1h later, class price $0.44 arrives: must NOT create a $0 ZeroBilled segment for the unpriced running hour!
+			var cls saladClass
+			_ = json.Unmarshal([]byte(`{"id":"11111111-1111-1111-1111-111111111111","name":"RTX 4090 (24 GB)","prices":[{"priority":"high","price":"0.44"}]}`), &cls)
+			rPriced := saladGroupRental(g, map[string]saladClass{clsA: cls})
+			reconcileRentalRateAt(rec, &rPriced, t0.Add(time.Hour))
+			rec.Alive = t0.Add(time.Hour)
+			for _, seg := range rec.Segments {
+				if seg.ZeroBilled {
+					t.Fatalf("unpriced running Salad interval must NOT be frozen as ZeroBilled: %+v", rec.Segments)
+				}
+			}
+			if got := rec.dollarsBetweenMode(t0, t0.Add(time.Hour), false); math.Abs(got-0.44) > 0.01 {
+				t.Fatalf("expected $0.44 for 1h running once price resolves, got $%.4f", got)
+			}
+		})
+
+		t.Run("p2_5_vast_offline_copy_keeps_disk_unknown_and_intrarow_conflict_preserved", func(t *testing.T) {
+			t0 := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
+			stStopped := "exited"
+			stOffline := "offline"
+			lbl := "stet-rp-01"
+			rowStopped := decodeVastRow(vastInstance{ID: 501, Label: &lbl, ActualStatus: &stStopped, CurState: "stopped", StartDate: float64(t0.Unix())})
+			rowOffline := decodeVastRow(vastInstance{ID: 501, Label: &lbl, ActualStatus: &stOffline, CurState: "stopped", StartDate: float64(t0.Unix())})
+			merged, err := mergeVastDecodedRows(rowStopped, rowOffline)
+			if err != nil {
+				t.Fatalf("mergeVastDecodedRows: %v", err)
+			}
+			if merged.rental.Offline || !merged.rental.DiskCostUnknown {
+				t.Fatalf("overlapping offline copy must NOT clear DiskCostUnknown on stopped non-offline row, got %+v", merged.rental)
+			}
+
+			stRun := "running"
+			gpuHigh := 0.75
+			rowConflict := decodeVastRow(vastInstance{ID: 502, Label: &lbl, ActualStatus: &stRun, DPHTotal: 0.60, DPHBase: 0.50, InstancePricing: &vastInstancePricing{GPUCostPerHour: &gpuHigh}})
+			rowCleanHigher := decodeVastRow(vastInstance{ID: 502, Label: &lbl, ActualStatus: &stRun, DPHTotal: 0.80})
+			merged2, err := mergeVastDecodedRows(rowConflict, rowCleanHigher)
+			if err != nil {
+				t.Fatalf("mergeVastDecodedRows conflict: %v", err)
+			}
+			if !merged2.rental.PartialRate || merged2.rental.Price < 0.79 {
+				t.Fatalf("intra-row pricing conflict must remain PartialRate=true even with higher top-level total on another page, got %+v", merged2.rental)
+			}
+		})
+
+		t.Run("p2_6_and_p2_7_retainFailedLedger_keeps_candidates_and_resolving_pr_keeps_other_candidate_spend", func(t *testing.T) {
+			home := t.TempDir()
+			t0 := time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC)
+			clk := newTestClock(t0)
+			k1, _ := newKey("stet-rp-01")
+			op, _ := newKey("op")
+			st := newFakeStet(t)
+			f, _ := newVastFleet(t, home, "http://127.0.0.1:1", st, clk.Now, []*Key{k1}, op, 2, 5.0, 10.0)
+			pr := &pendingRent{ID: "pend-1", Market: "vast", Handle: k1.Handle, Cost: 0.40, Created: t0}
+			if err := f.writeLedger(&ledger{Pods: map[string]*podRecord{}, Pending: map[string]*pendingRent{"pend-1": pr}}); err != nil {
+				t.Fatal(err)
+			}
+			// Simulate failed writeLedger after CandidateIDs were populated.
+			lFail := &ledger{
+				Pods: map[string]*podRecord{},
+				Pending: map[string]*pendingRent{
+					"pend-1": {ID: "pend-1", Market: "vast", Handle: k1.Handle, Cost: 0.40, Created: t0, CandidateIDs: []string{"101", "102"}},
+				},
+				DatedCharges: map[string]map[string]dayTransferCharge{
+					"vast:102": {t0.Format("2006-01-02"): {Down: 5.00}},
+				},
+			}
+			f.retainFailedLedger(lFail)
+			lReload, err := f.readLedger()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if lReload.Pending["pend-1"] == nil || len(lReload.Pending["pend-1"].CandidateIDs) != 2 {
+				t.Fatalf("retainFailedLedger must preserve CandidateIDs on readLedger, got %+v", lReload.Pending["pend-1"])
+			}
+			// Now preserve non-adopted candidate 102 when pend-1 resolves on 101: spentFor must still include $5!
+			f.preserveOtherPendingCandidateTransfers(lReload, lReload.Pending["pend-1"], "101", t0.Add(time.Minute))
+			delete(lReload.Pending, "pend-1")
+			spent, err := f.spentFor(lReload, startOfDay(t0), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if math.Abs(spent-5.00) > 0.01 {
+				t.Fatalf("resolving pending on 101 must retain $5.00 transfer spend of other candidate 102, got $%.4f", spent)
 			}
 		})
 	})

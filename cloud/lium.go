@@ -170,6 +170,21 @@ func (m *liumMarket) PrepareRent(ctx context.Context, _ Offer, l Launch) (Launch
 	return l, nil
 }
 
+// CleanupPreparedRent deletes a prepared one-time Lium template when the fleet abandons the
+// purchase attempt before sending POST /executors/{id}/rent (or after a confirmed rejection that
+// never created a pod), avoiding leaked orphan templates while preserving templates for uncertain
+// sent rent outcomes.
+func (m *liumMarket) CleanupPreparedRent(ctx context.Context, l Launch) error {
+	if strings.TrimSpace(l.TemplateID) == "" {
+		return nil
+	}
+	status, err := m.a.doOnce(ctx, "DELETE", "/templates/"+url.PathEscape(l.TemplateID), nil, nil)
+	if err != nil && status != 404 {
+		return err
+	}
+	return nil
+}
+
 // Rent rents one GPU on a node. Lium takes a container's settings only from a template, so each
 // machine has a template of its own, used once: its environment, the worker script among it,
 // and the worker as the container's command. The rent pays no more than the price offered

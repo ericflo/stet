@@ -572,6 +572,11 @@ func (v *vastInstance) UnmarshalJSON(data []byte) error {
 // When Vast omits dph_total and falls back to dph_base (+ any reported disk storage component),
 // partial is true so the ledger preserves previously known storage/transfer cost components.
 func vastInstanceRate(i vastInstance) (price, basePrice, diskCost float64, partial bool) {
+	price, basePrice, diskCost, partial, _ = vastInstanceRateInfo(i)
+	return price, basePrice, diskCost, partial
+}
+
+func vastInstanceRateInfo(i vastInstance) (price, basePrice, diskCost float64, partial, conflict bool) {
 	if nonNegFinite(i.DiskSpace) && i.DiskSpace > 0 && nonNegFinite(i.StorageCost) {
 		diskCost = i.DiskSpace * i.StorageCost / 720.0
 	}
@@ -583,20 +588,32 @@ func vastInstanceRate(i vastInstance) (price, basePrice, diskCost float64, parti
 	}
 	if validRate(i.DPHBase) {
 		basePrice = i.DPHBase
-	} else if i.InstancePricing != nil && i.InstancePricing.GPUCostPerHour != nil && validRate(*i.InstancePricing.GPUCostPerHour) {
-		basePrice = *i.InstancePricing.GPUCostPerHour
+	}
+	baseConflict := false
+	if i.InstancePricing != nil && i.InstancePricing.GPUCostPerHour != nil && validRate(*i.InstancePricing.GPUCostPerHour) {
+		if !validRate(basePrice) {
+			basePrice = *i.InstancePricing.GPUCostPerHour
+		} else if math.Abs(*i.InstancePricing.GPUCostPerHour-basePrice) > 1e-6 {
+			if *i.InstancePricing.GPUCostPerHour > basePrice {
+				basePrice = *i.InstancePricing.GPUCostPerHour
+			}
+			baseConflict = true
+		}
 	}
 	if validRate(i.DPHTotal) {
 		price = i.DPHTotal
 		if validRate(basePrice) && basePrice+diskCost > price {
+			if i.InstancePricing != nil && i.InstancePricing.GPUCostPerHour != nil && validRate(*i.InstancePricing.GPUCostPerHour) && *i.InstancePricing.GPUCostPerHour > i.DPHTotal+1e-6 {
+				baseConflict = true
+			}
 			price = basePrice + diskCost
 		}
-		return price, basePrice, diskCost, false
+		return price, basePrice, diskCost, baseConflict, baseConflict
 	}
 	if validRate(basePrice) {
-		return basePrice + diskCost, basePrice, diskCost, true
+		return basePrice + diskCost, basePrice, diskCost, true, baseConflict
 	}
-	return 0, 0, diskCost, false
+	return 0, 0, diskCost, false, baseConflict
 }
 
 // vastStoppedDiskCost infers storage billing for a stopped Vast.ai instance when Vast omits
@@ -798,15 +815,14 @@ func vastInstanceRental(i vastInstance) Rental {
 	return r
 }
 
-func vastStateRank(i vastInstance) int {
-	state, status := vastState(i)
-	switch state {
+func vastRentalStateRank(r Rental) int {
+	switch r.State {
 	case "running", "starting":
 		return 4
 	case "unknown":
 		return 3
 	case "stopped":
-		if status == "offline" {
+		if r.Offline {
 			return 1
 		}
 		return 2
@@ -815,166 +831,339 @@ func vastStateRank(i vastInstance) int {
 	}
 }
 
-func cloneFloatPtr(p *float64) *float64 {
+type vastOptFieldValidity struct {
+	present bool
+	ok      bool
+	val     float64
+}
+
+func checkVastOptField(present bool, val float64) vastOptFieldValidity {
+	if !present {
+		return vastOptFieldValidity{}
+	}
+	return vastOptFieldValidity{present: true, ok: nonNegFinite(val), val: val}
+}
+
+func checkVastPtrField(p *float64) vastOptFieldValidity {
 	if p == nil {
-		return nil
+		return vastOptFieldValidity{}
 	}
-	v := *p
-	return &v
+	return vastOptFieldValidity{present: true, ok: nonNegFinite(*p), val: *p}
 }
 
-func mergeVastOptCounter(id int64, field string, a, b *float64) (*float64, error) {
-	if a == nil {
-		return cloneFloatPtr(b), nil
+func mergeVastFieldValidity(id int64, field string, a, b vastOptFieldValidity) (vastOptFieldValidity, error) {
+	if !a.present {
+		return b, nil
 	}
-	if b == nil {
-		return cloneFloatPtr(a), nil
+	if !b.present {
+		return a, nil
 	}
-	aOK, bOK := nonNegFinite(*a), nonNegFinite(*b)
-	if aOK != bOK {
-		return nil, fmt.Errorf("Vast inventory repeated instance %d with conflicting %s validity (%v vs %v)", id, field, *a, *b)
+	if a.ok != b.ok {
+		return vastOptFieldValidity{}, fmt.Errorf("Vast inventory repeated instance %d with conflicting %s validity (%v vs %v)", id, field, a.val, b.val)
 	}
-	if !aOK {
-		return cloneFloatPtr(a), nil
+	if !a.ok {
+		return a, nil
 	}
-	if *b > *a {
-		return cloneFloatPtr(b), nil
+	if b.val > a.val {
+		return b, nil
 	}
-	return cloneFloatPtr(a), nil
+	return a, nil
 }
 
-func mergeVastSetFloat(id int64, field string, dstVal *float64, dstSet *bool, srcVal float64, srcSet bool) error {
-	if !srcSet {
-		return nil
-	}
-	if !*dstSet {
-		*dstVal = srcVal
-		*dstSet = true
-		return nil
-	}
-	dOK, sOK := nonNegFinite(*dstVal), nonNegFinite(srcVal)
-	if dOK != sOK {
-		return fmt.Errorf("Vast inventory repeated instance %d with conflicting %s validity (%v vs %v)", id, field, *dstVal, srcVal)
-	}
-	if sOK && srcVal > *dstVal {
-		*dstVal = srcVal
-	}
-	return nil
+// vastDecodedRow holds one Vast instance whose monetary rates and transfer charges were computed
+// strictly within that individual row BEFORE deduplicating/merging across overlapping pages, so
+// cross-page merging never mixes a quantity from one copy with a unit price from another or lets
+// a low top-level rate shadow a higher nested pricing representation.
+type vastDecodedRow struct {
+	id               int64
+	rental           Rental
+	publicIP         string
+	hostPort         string
+	examinerTransfer float64
+	rateConflict     bool
+
+	// Raw per-field validity & rate metadata used solely for conflict detection across pages
+	// (never cross-multiplied across copies).
+	transferCost      vastOptFieldValidity
+	downBilled        vastOptFieldValidity
+	upBilled          vastOptFieldValidity
+	downCost          vastOptFieldValidity
+	upCost            vastOptFieldValidity
+	diskSpace         vastOptFieldValidity
+	storageCost       vastOptFieldValidity
+	storageTotalCost  vastOptFieldValidity
+	gpuCostPerHour    vastOptFieldValidity
+	diskHour          vastOptFieldValidity
+	totalHour         vastOptFieldValidity
+	discountTotalHour vastOptFieldValidity
+	discountedTPH     vastOptFieldValidity
 }
 
-func mergeVastPricing(id int64, a, b *vastInstancePricing) (*vastInstancePricing, error) {
-	if a == nil && b == nil {
-		return nil, nil
+func decodeVastRow(i vastInstance) vastDecodedRow {
+	hostPort := ""
+	for _, p := range i.Ports["8000/tcp"] {
+		if hp := strings.TrimSpace(p.HostPort); hp != "" {
+			hostPort = hp
+			break
+		}
 	}
-	if a == nil {
-		a = &vastInstancePricing{}
+	_, _, _, _, conflict := vastInstanceRateInfo(i)
+	row := vastDecodedRow{
+		id:               i.ID,
+		rental:           vastInstanceRental(i),
+		publicIP:         strings.TrimSpace(i.PublicIPAddr),
+		hostPort:         hostPort,
+		examinerTransfer: examinerOfferTransferDollars(i.InetDownCost),
+		rateConflict:     conflict,
+		transferCost:     checkVastPtrField(i.TransferCostBilled),
+		downBilled:       checkVastPtrField(i.InetDownBilled),
+		upBilled:         checkVastPtrField(i.InetUpBilled),
+		downCost:         checkVastOptField(i.inetDownCostSet, i.InetDownCost),
+		upCost:           checkVastOptField(i.inetUpCostSet, i.InetUpCost),
+		diskSpace:        checkVastOptField(i.diskSpaceSet, i.DiskSpace),
+		storageCost:      checkVastOptField(i.storageCostSet, i.StorageCost),
+		storageTotalCost: checkVastOptField(i.storageTotalCostSet, i.StorageTotalCost),
 	}
-	if b == nil {
-		b = &vastInstancePricing{}
+	if i.InstancePricing != nil {
+		row.gpuCostPerHour = checkVastPtrField(i.InstancePricing.GPUCostPerHour)
+		row.diskHour = checkVastPtrField(i.InstancePricing.DiskHour)
+		row.totalHour = checkVastPtrField(i.InstancePricing.TotalHour)
+		row.discountTotalHour = checkVastPtrField(i.InstancePricing.DiscountTotalHour)
+		row.discountedTPH = checkVastPtrField(i.InstancePricing.DiscountedTotalPerHour)
 	}
-	var out vastInstancePricing
+	return row
+}
+
+// mergeVastDecodedRows merges overlapping paginated copies of the same Vast contract ID using the
+// monetary figures already computed within each row. Conflicting labels or counter validity fail
+// closed; conflicting pricing representations preserve the higher conservative rate AND mark
+// PartialRate=true so purchases defer until a consistent listing is observed.
+func mergeVastDecodedRows(prev, cur vastDecodedRow) (vastDecodedRow, error) {
+	if strings.TrimSpace(prev.rental.Name) != "" && strings.TrimSpace(cur.rental.Name) != "" && prev.rental.Name != cur.rental.Name {
+		return vastDecodedRow{}, fmt.Errorf("Vast inventory repeated instance %d with conflicting labels %q and %q", prev.id, prev.rental.Name, cur.rental.Name)
+	}
 	var err error
-	if out.GPUCostPerHour, err = mergeVastOptCounter(id, "instance.gpuCostPerHour", a.GPUCostPerHour, b.GPUCostPerHour); err != nil {
-		return nil, err
-	}
-	if out.DiskHour, err = mergeVastOptCounter(id, "instance.diskHour", a.DiskHour, b.DiskHour); err != nil {
-		return nil, err
-	}
-	if out.TotalHour, err = mergeVastOptCounter(id, "instance.totalHour", a.TotalHour, b.TotalHour); err != nil {
-		return nil, err
-	}
-	if out.DiscountTotalHour, err = mergeVastOptCounter(id, "instance.discountTotalHour", a.DiscountTotalHour, b.DiscountTotalHour); err != nil {
-		return nil, err
-	}
-	if out.DiscountedTotalPerHour, err = mergeVastOptCounter(id, "instance.discountedTotalPerHour", a.DiscountedTotalPerHour, b.DiscountedTotalPerHour); err != nil {
-		return nil, err
-	}
-	return &out, nil
-}
-
-// mergeVastInstances merges overlapping paginated copies of the same contract ID while preserving
-// cumulative billing observations (transfer counters, billed bandwidth, hourly compute/storage
-// rates), non-empty labels, and the more conservative lifecycle state.
-func mergeVastInstances(prev, cur vastInstance) (vastInstance, error) {
-	prevLbl, curLbl := "", ""
-	if prev.Label != nil {
-		prevLbl = *prev.Label
-	}
-	if cur.Label != nil {
-		curLbl = *cur.Label
-	}
-	if strings.TrimSpace(prevLbl) != "" && strings.TrimSpace(curLbl) != "" && prevLbl != curLbl {
-		return vastInstance{}, fmt.Errorf("Vast inventory repeated instance %d with conflicting labels %q and %q", prev.ID, prevLbl, curLbl)
-	}
-	// Prefer the more conservative (live/non-offline) lifecycle state, breaking ties in favor of
-	// the newer page row `cur`.
-	out, other := cur, prev
-	if vastStateRank(prev) > vastStateRank(cur) {
+	out := cur
+	other := prev
+	if vastRentalStateRank(prev.rental) > vastRentalStateRank(cur.rental) {
 		out, other = prev, cur
 	}
-	if (out.Label == nil || strings.TrimSpace(*out.Label) == "") && other.Label != nil && strings.TrimSpace(*other.Label) != "" {
-		lbl := *other.Label
-		out.Label = &lbl
+	if out.transferCost, err = mergeVastFieldValidity(prev.id, "transfer_cost", prev.transferCost, cur.transferCost); err != nil {
+		return vastDecodedRow{}, err
 	}
-	if out.GPUName == "" && other.GPUName != "" {
-		out.GPUName = other.GPUName
+	if out.downBilled, err = mergeVastFieldValidity(prev.id, "inet_down_billed", prev.downBilled, cur.downBilled); err != nil {
+		return vastDecodedRow{}, err
 	}
-	if strings.TrimSpace(out.PublicIPAddr) == "" && strings.TrimSpace(other.PublicIPAddr) != "" {
-		out.PublicIPAddr = other.PublicIPAddr
+	if out.upBilled, err = mergeVastFieldValidity(prev.id, "inet_up_billed", prev.upBilled, cur.upBilled); err != nil {
+		return vastDecodedRow{}, err
 	}
-	if len(out.Ports) == 0 && len(other.Ports) > 0 {
-		out.Ports = other.Ports
+	if out.downCost, err = mergeVastFieldValidity(prev.id, "inet_down_cost", prev.downCost, cur.downCost); err != nil {
+		return vastDecodedRow{}, err
 	}
-	if (out.StatusMsg == nil || strings.TrimSpace(*out.StatusMsg) == "") && other.StatusMsg != nil && strings.TrimSpace(*other.StatusMsg) != "" {
-		msg := *other.StatusMsg
-		out.StatusMsg = &msg
+	if out.upCost, err = mergeVastFieldValidity(prev.id, "inet_up_cost", prev.upCost, cur.upCost); err != nil {
+		return vastDecodedRow{}, err
 	}
-	if other.StartDate > 0 && (out.StartDate <= 0 || other.StartDate < out.StartDate) {
-		out.StartDate = other.StartDate
+	if out.diskSpace, err = mergeVastFieldValidity(prev.id, "disk_space", prev.diskSpace, cur.diskSpace); err != nil {
+		return vastDecodedRow{}, err
 	}
-	if validRate(other.DPHTotal) && (!validRate(out.DPHTotal) || other.DPHTotal > out.DPHTotal) {
-		out.DPHTotal = other.DPHTotal
+	if out.storageCost, err = mergeVastFieldValidity(prev.id, "storage_cost", prev.storageCost, cur.storageCost); err != nil {
+		return vastDecodedRow{}, err
 	}
-	if validRate(other.DPHBase) && (!validRate(out.DPHBase) || other.DPHBase > out.DPHBase) {
-		out.DPHBase = other.DPHBase
+	if out.storageTotalCost, err = mergeVastFieldValidity(prev.id, "storage_total_cost", prev.storageTotalCost, cur.storageTotalCost); err != nil {
+		return vastDecodedRow{}, err
 	}
-	var err error
-	if err = mergeVastSetFloat(prev.ID, "disk_space", &out.DiskSpace, &out.diskSpaceSet, other.DiskSpace, other.diskSpaceSet); err != nil {
-		return vastInstance{}, err
+	if out.gpuCostPerHour, err = mergeVastFieldValidity(prev.id, "instance.gpuCostPerHour", prev.gpuCostPerHour, cur.gpuCostPerHour); err != nil {
+		return vastDecodedRow{}, err
 	}
-	if err = mergeVastSetFloat(prev.ID, "storage_cost", &out.StorageCost, &out.storageCostSet, other.StorageCost, other.storageCostSet); err != nil {
-		return vastInstance{}, err
+	if out.diskHour, err = mergeVastFieldValidity(prev.id, "instance.diskHour", prev.diskHour, cur.diskHour); err != nil {
+		return vastDecodedRow{}, err
 	}
-	if err = mergeVastSetFloat(prev.ID, "storage_total_cost", &out.StorageTotalCost, &out.storageTotalCostSet, other.StorageTotalCost, other.storageTotalCostSet); err != nil {
-		return vastInstance{}, err
+	if out.totalHour, err = mergeVastFieldValidity(prev.id, "instance.totalHour", prev.totalHour, cur.totalHour); err != nil {
+		return vastDecodedRow{}, err
 	}
-	if out.InstancePricing, err = mergeVastPricing(prev.ID, out.InstancePricing, other.InstancePricing); err != nil {
-		return vastInstance{}, err
+	if out.discountTotalHour, err = mergeVastFieldValidity(prev.id, "instance.discountTotalHour", prev.discountTotalHour, cur.discountTotalHour); err != nil {
+		return vastDecodedRow{}, err
 	}
-	if err = mergeVastSetFloat(prev.ID, "inet_down_cost", &out.InetDownCost, &out.inetDownCostSet, other.InetDownCost, other.inetDownCostSet); err != nil {
-		return vastInstance{}, err
+	if out.discountedTPH, err = mergeVastFieldValidity(prev.id, "instance.discountedTotalPerHour", prev.discountedTPH, cur.discountedTPH); err != nil {
+		return vastDecodedRow{}, err
 	}
-	if err = mergeVastSetFloat(prev.ID, "inet_up_cost", &out.InetUpCost, &out.inetUpCostSet, other.InetUpCost, other.inetUpCostSet); err != nil {
-		return vastInstance{}, err
+
+	rOut, rOther := out.rental, other.rental
+	if strings.TrimSpace(rOut.Name) == "" && strings.TrimSpace(rOther.Name) != "" {
+		rOut.Name = rOther.Name
 	}
-	if out.TransferCostBilled, err = mergeVastOptCounter(prev.ID, "transfer_cost", prev.TransferCostBilled, cur.TransferCostBilled); err != nil {
-		return vastInstance{}, err
+	if rOut.Card == "" && rOther.Card != "" {
+		rOut.Card = rOther.Card
 	}
-	if out.InetDownBilled, err = mergeVastOptCounter(prev.ID, "inet_down_billed", prev.InetDownBilled, cur.InetDownBilled); err != nil {
-		return vastInstance{}, err
+	if rOut.Detail == "" && rOther.Detail != "" {
+		rOut.Detail = rOther.Detail
 	}
-	if out.InetUpBilled, err = mergeVastOptCounter(prev.ID, "inet_up_billed", prev.InetUpBilled, cur.InetUpBilled); err != nil {
-		return vastInstance{}, err
+	if out.publicIP == "" && other.publicIP != "" {
+		out.publicIP = other.publicIP
 	}
+	if out.hostPort == "" && other.hostPort != "" {
+		out.hostPort = other.hostPort
+	}
+	if !rOther.Created.IsZero() && (rOut.Created.IsZero() || rOther.Created.Before(rOut.Created)) {
+		rOut.Created = rOther.Created
+	}
+
+	// Merge per-row hourly compute rates without letting a lower top-level rate hide a higher
+	// nested pricing representation. Conflicting representations preserve the higher rate and
+	// mark PartialRate=true so admission defers purchases until a consistent poll arrives.
+	pA, pB := prev.rental, cur.rental
+	hasA, hasB := validRate(pA.Price), validRate(pB.Price)
+	priceConflict := false
+	switch {
+	case hasA && hasB:
+		rOut.Price = max(pA.Price, pB.Price)
+		switch {
+		case !pA.PartialRate && !pB.PartialRate:
+			if math.Abs(pA.Price-pB.Price) > 1e-6 || (validRate(pA.BasePrice) && validRate(pB.BasePrice) && math.Abs(pA.BasePrice-pB.BasePrice) > 1e-6) {
+				priceConflict = true
+			}
+			rOut.PartialRate = priceConflict
+		case !pA.PartialRate && pB.PartialRate:
+			covered := pB.Price <= pA.Price+1e-6 && (!validRate(pA.BasePrice) || !validRate(pB.BasePrice) || math.Abs(pA.BasePrice-pB.BasePrice) <= 1e-6)
+			if !covered {
+				priceConflict = true
+			}
+			rOut.PartialRate = !covered
+		case pA.PartialRate && !pB.PartialRate:
+			covered := pA.Price <= pB.Price+1e-6 && (!validRate(pA.BasePrice) || !validRate(pB.BasePrice) || math.Abs(pA.BasePrice-pB.BasePrice) <= 1e-6)
+			if !covered {
+				priceConflict = true
+			}
+			rOut.PartialRate = !covered
+		default:
+			rOut.PartialRate = true
+		}
+	case hasA:
+		rOut.Price = pA.Price
+		rOut.PartialRate = pA.PartialRate
+	case hasB:
+		rOut.Price = pB.Price
+		rOut.PartialRate = pB.PartialRate
+	default:
+		rOut.Price = 0
+		rOut.PartialRate = pA.PartialRate || pB.PartialRate
+	}
+	rOut.BasePrice = 0
+	if validRate(pA.BasePrice) {
+		rOut.BasePrice = pA.BasePrice
+	}
+	if validRate(pB.BasePrice) && pB.BasePrice > rOut.BasePrice {
+		rOut.BasePrice = pB.BasePrice
+	}
+
+	// Merge per-row computed disk rates without cross-multiplying disk_space * storage_cost across rows.
+	rOut.DiskCost = 0
+	if validRate(pA.DiskCost) {
+		rOut.DiskCost = pA.DiskCost
+	}
+	if validRate(pB.DiskCost) && pB.DiskCost > rOut.DiskCost {
+		rOut.DiskCost = pB.DiskCost
+	}
+	if validRate(pA.DiskCost) && validRate(pB.DiskCost) && math.Abs(pA.DiskCost-pB.DiskCost) > 1e-6 {
+		priceConflict = true
+		rOut.PartialRate = true
+	}
+	if rOut.State == "stopped" && !rOut.Offline && !validRate(rOut.DiskCost) {
+		aStoppedOnline := pA.State == "stopped" && !pA.Offline
+		bStoppedOnline := pB.State == "stopped" && !pB.Offline
+		switch {
+		case aStoppedOnline && bStoppedOnline:
+			rOut.DiskCostUnknown = pA.DiskCostUnknown && pB.DiskCostUnknown
+		case aStoppedOnline:
+			rOut.DiskCostUnknown = pA.DiskCostUnknown
+		case bStoppedOnline:
+			rOut.DiskCostUnknown = pB.DiskCostUnknown
+		}
+	} else {
+		rOut.DiskCostUnknown = false
+	}
+
+	// Merge per-row computed transfer dollars without cross-multiplying billed GB * unit cost across rows.
+	rOut.FixedCost = max(max(0, pA.FixedCost), max(0, pB.FixedCost))
+	rOut.FixedCostEstimated = rOut.FixedCost > 0
+	out.examinerTransfer = max(max(0, prev.examinerTransfer), max(0, cur.examinerTransfer))
+	trA, trB := rentalTransferReading(&pA), rentalTransferReading(&pB)
+	var tr transferReading
+	tr.TotalObserved = trA.TotalObserved || trB.TotalObserved
+	if tr.TotalObserved {
+		tr.Total = max(trA.Total, trB.Total)
+	}
+	tr.DownObserved = trA.DownObserved || trB.DownObserved
+	if tr.DownObserved {
+		tr.Down = max(trA.Down, trB.Down)
+	}
+	tr.UpObserved = trA.UpObserved || trB.UpObserved
+	if tr.UpObserved {
+		tr.Up = max(trA.Up, trB.Up)
+	}
+	if !tr.TotalObserved {
+		tr.TotalUnpriced = trA.TotalUnpriced || trB.TotalUnpriced
+		tr.DownUnpriced = (trA.DownUnpriced && !(trB.DownObserved && cur.downBilled.present && cur.downBilled.ok && (!prev.downBilled.present || !prev.downBilled.ok || cur.downBilled.val >= prev.downBilled.val-1e-9))) ||
+			(trB.DownUnpriced && !(trA.DownObserved && prev.downBilled.present && prev.downBilled.ok && (!cur.downBilled.present || !cur.downBilled.ok || prev.downBilled.val >= cur.downBilled.val-1e-9)))
+		tr.UpUnpriced = (trA.UpUnpriced && !(trB.UpObserved && cur.upBilled.present && cur.upBilled.ok && (!prev.upBilled.present || !prev.upBilled.ok || cur.upBilled.val >= prev.upBilled.val-1e-9))) ||
+			(trB.UpUnpriced && !(trA.UpObserved && prev.upBilled.present && prev.upBilled.ok && (!cur.upBilled.present || !cur.upBilled.ok || prev.upBilled.val >= cur.upBilled.val-1e-9)))
+	}
+	if tr.TotalObserved || tr.DownObserved || tr.UpObserved {
+		eff := 0.0
+		if tr.DownObserved {
+			eff += tr.Down
+		}
+		if tr.UpObserved {
+			eff += tr.Up
+		}
+		if tr.TotalObserved && tr.Total > eff {
+			eff = tr.Total
+		}
+		if nonNegFinite(eff) {
+			tr.Effective = eff
+			tr.Observed = true
+		} else {
+			tr.TotalUnpriced = true
+		}
+	}
+	rOut.ObservedTransferCost = tr.Effective
+	rOut.TransferObserved = tr.Observed
+	rOut.ObservedTransferDown = tr.Down
+	rOut.TransferDownObserved = tr.DownObserved
+	rOut.TransferDownUnpriced = tr.DownUnpriced
+	rOut.ObservedTransferUp = tr.Up
+	rOut.TransferUpObserved = tr.UpObserved
+	rOut.TransferUpUnpriced = tr.UpUnpriced
+	rOut.ObservedTransferTotal = tr.Total
+	rOut.TransferTotalObserved = tr.TotalObserved
+	rOut.TransferTotalUnpriced = tr.TotalUnpriced
+
+	// Flag conflicting explicit bandwidth unit prices across copies so purchases defer on that poll
+	// while keeping the exact per-row computed transfer spend (never cross-multiplying max GB * max $/GB).
+	if prev.downCost.present && cur.downCost.present && prev.downCost.ok && cur.downCost.ok && math.Abs(prev.downCost.val-cur.downCost.val) > 1e-6 {
+		priceConflict = true
+		rOut.PartialRate = true
+	}
+	if prev.upCost.present && cur.upCost.present && prev.upCost.ok && cur.upCost.ok && math.Abs(prev.upCost.val-cur.upCost.val) > 1e-6 {
+		priceConflict = true
+		rOut.PartialRate = true
+	}
+	// Preserve any explicit intra-row or cross-row pricing conflict so a clean top-level total on
+	// another page cannot silently clear an explicit pricing discrepancy.
+	out.rateConflict = prev.rateConflict || cur.rateConflict || priceConflict
+	if out.rateConflict {
+		rOut.PartialRate = true
+	}
+	out.rental = rOut
 	return out, nil
 }
 
-// listVastInstances traverses all /api/v1/instances/ pages and verifies pagination completeness
+// listVastRows traverses all /api/v1/instances/ pages and verifies pagination completeness
 // (per-page instances_found/count, distinct contract IDs vs reported total_instances/total_count,
-// and label_counts coverage) while merging cumulative billing fields across overlapping pages
-// before returning the inventory snapshot.
-func (m *vastMarket) listVastInstances(ctx context.Context) ([]vastInstance, error) {
-	var all []vastInstance
+// and label_counts coverage) while computing monetary amounts strictly within each row before
+// merging duplicate copies across overlapping pages.
+func (m *vastMarket) listVastRows(ctx context.Context) ([]vastDecodedRow, error) {
+	var all []vastDecodedRow
 	idxByID := map[int64]int{}
 	after := ""
 	seenTokens := map[string]bool{}
@@ -1010,8 +1199,9 @@ func (m *vastMarket) listVastInstances(ctx context.Context) ([]vastInstance, err
 		}
 		newDistinctOnPage := 0
 		for _, i := range p.Instances {
+			row := decodeVastRow(i)
 			if idx, exists := idxByID[i.ID]; exists {
-				merged, merr := mergeVastInstances(all[idx], i)
+				merged, merr := mergeVastDecodedRows(all[idx], row)
 				if merr != nil {
 					return nil, merr
 				}
@@ -1020,7 +1210,7 @@ func (m *vastMarket) listVastInstances(ctx context.Context) ([]vastInstance, err
 			}
 			idxByID[i.ID] = len(all)
 			newDistinctOnPage++
-			all = append(all, i)
+			all = append(all, row)
 		}
 		if page > 0 && len(p.Instances) > 0 && newDistinctOnPage == 0 {
 			return nil, fmt.Errorf("Vast inventory page %d returned %d duplicate instances with 0 new contract IDs", page+1, len(p.Instances))
@@ -1030,12 +1220,8 @@ func (m *vastMarket) listVastInstances(ctx context.Context) ([]vastInstance, err
 				return nil, fmt.Errorf("Vast inventory incomplete: reported total_instances/total_count=%d (last=%d) but returned %d distinct instances", maxTotal, lastTotal, len(idxByID))
 			}
 			seenLabels := map[string]int{}
-			for _, i := range all {
-				lbl := ""
-				if i.Label != nil {
-					lbl = *i.Label
-				}
-				seenLabels[lbl]++
+			for _, row := range all {
+				seenLabels[row.rental.Name]++
 			}
 			for lbl, want := range maxLabelCounts {
 				if want > 0 && seenLabels[lbl] < want {
@@ -1054,13 +1240,13 @@ func (m *vastMarket) listVastInstances(ctx context.Context) ([]vastInstance, err
 }
 
 func (m *vastMarket) Rentals(ctx context.Context) ([]Rental, error) {
-	instances, err := m.listVastInstances(ctx)
+	rows, err := m.listVastRows(ctx)
 	if err != nil {
 		return nil, err
 	}
-	all := make([]Rental, 0, len(instances))
-	for _, i := range instances {
-		all = append(all, vastInstanceRental(i))
+	all := make([]Rental, 0, len(rows))
+	for _, row := range rows {
+		all = append(all, row.rental)
 	}
 	return all, nil
 }
@@ -1594,47 +1780,27 @@ func (m *vastMarket) RentExaminer(ctx context.Context, offerID string, l Examine
 // ListExaminers lists every Vast.ai instance labelled as a stet-cloud ephemeral examiner,
 // including its mapped public IP and host port for container port 8000/tcp.
 func (m *vastMarket) ListExaminers(ctx context.Context) ([]ExaminerInstance, error) {
-	instances, err := m.listVastInstances(ctx)
+	rows, err := m.listVastRows(ctx)
 	if err != nil {
 		return nil, err
 	}
 	var all []ExaminerInstance
-	for _, i := range instances {
-		label := ""
-		if i.Label != nil {
-			label = *i.Label
-		}
-		if !strings.HasPrefix(label, examinerLabelPrefix) {
+	for _, row := range rows {
+		r := row.rental
+		if !strings.HasPrefix(r.Name, examinerLabelPrefix) {
 			continue
 		}
-		state, status := vastState(i)
-		hostPort := ""
-		for _, p := range i.Ports["8000/tcp"] {
-			if hp := strings.TrimSpace(p.HostPort); hp != "" {
-				hostPort = hp
-				break
-			}
-		}
-		var created time.Time
-		if i.StartDate > 0 {
-			created = time.Unix(int64(i.StartDate), 0)
-		}
-		price, basePrice, diskCost, partial := vastInstanceRate(i)
-		diskCost = vastStoppedDiskCost(state, i.DPHTotal, basePrice, diskCost)
-		diskCostUnknown := vastStoppedDiskCostUnknown(state, status, i, basePrice, diskCost)
-		transferDollars := examinerOfferTransferDollars(i.InetDownCost)
-		tr := vastInstanceTransferReading(i)
 		all = append(all, ExaminerInstance{
-			ID: strconv.FormatInt(i.ID, 10), Label: label, State: state, Status: status,
-			Stopped: state == "stopped", Offline: state == "stopped" && status == "offline",
-			PublicIP: strings.TrimSpace(i.PublicIPAddr), HostPort: hostPort,
-			Price: price, BasePrice: basePrice, DiskCost: diskCost, DiskCostUnknown: diskCostUnknown,
-			TransferDollars: transferDollars, TransferEstimated: transferDollars > 0,
-			ObservedTransferCost: tr.Effective, TransferObserved: tr.Observed,
-			ObservedTransferDown: tr.Down, TransferDownObserved: tr.DownObserved, TransferDownUnpriced: tr.DownUnpriced,
-			ObservedTransferUp: tr.Up, TransferUpObserved: tr.UpObserved, TransferUpUnpriced: tr.UpUnpriced,
-			ObservedTransferTotal: tr.Total, TransferTotalObserved: tr.TotalObserved, TransferTotalUnpriced: tr.TotalUnpriced,
-			PartialRate: partial, Created: created,
+			ID: r.ID, Label: r.Name, State: r.State, Status: r.Status,
+			Stopped: r.State == "stopped", Offline: r.Offline,
+			PublicIP: row.publicIP, HostPort: row.hostPort,
+			Price: r.Price, BasePrice: r.BasePrice, DiskCost: r.DiskCost, DiskCostUnknown: r.DiskCostUnknown,
+			TransferDollars: row.examinerTransfer, TransferEstimated: row.examinerTransfer > 0,
+			ObservedTransferCost: r.ObservedTransferCost, TransferObserved: r.TransferObserved,
+			ObservedTransferDown: r.ObservedTransferDown, TransferDownObserved: r.TransferDownObserved, TransferDownUnpriced: r.TransferDownUnpriced,
+			ObservedTransferUp: r.ObservedTransferUp, TransferUpObserved: r.TransferUpObserved, TransferUpUnpriced: r.TransferUpUnpriced,
+			ObservedTransferTotal: r.ObservedTransferTotal, TransferTotalObserved: r.TransferTotalObserved, TransferTotalUnpriced: r.TransferTotalUnpriced,
+			PartialRate: r.PartialRate, Created: r.Created,
 		})
 	}
 	return all, nil

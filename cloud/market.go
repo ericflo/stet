@@ -135,7 +135,10 @@ type Rental struct {
 	Host                  string // provider host/server ID when reported (e.g. Clore order server ID `si`)
 	Card                  string
 	Replicas              int     // active replica count for grouped providers (e.g. Salad); <=1 means 1 machine
-	Price                 float64 // dollars an hour (total across all active replicas)
+	BillableReplicas      int     // billable running replica count when distinct from requested Replicas (e.g. Salad)
+	Price                 float64 // dollars an hour (prospective total across all requested/active replicas)
+	BillablePrice         float64 // dollars an hour currently accruing spend (e.g. Salad running replicas only)
+	HasBillablePrice      bool    // true when BillablePrice explicitly specifies ongoing spend accrual (including $0 while allocating/creating)
 	BasePrice             float64 // compute-only hourly rate when reported alongside Price (e.g. Vast dph_base)
 	DiskCost              float64 // hourly storage rate when reported on the instance (e.g. Vast storage_cost * disk_space / 720)
 	DiskCostUnknown       bool    // true when a stopped instance has attached storage whose price was not reported (distinct from explicit $0)

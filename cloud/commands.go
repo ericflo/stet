@@ -450,8 +450,8 @@ func tick(ctx context.Context, f *Fleet) (err error) {
 			rateErr = fmt.Errorf("live hourly spend is incomplete (%s has no reported hourly rate)", v.unknownRateSummary())
 		}
 		refreshTickExaminerAdmission := func() (ExaminerAdmissionSnapshot, error) {
+			billingErr := f.refreshStaleDatedCharges(ctx, v.Ledger, v.AnsweredMarkets, f.now())
 			now := f.now()
-			billingErr := f.refreshStaleDatedCharges(ctx, v.Ledger, v.AnsweredMarkets, now)
 			f.reconcileStaleWorkerRentals(v, now)
 			if billingErr != nil {
 				var bcErr *billingCoverageError
@@ -1241,8 +1241,8 @@ func reconcileExaminerOnce(ctx context.Context, f *Fleet) error {
 			}
 		}
 		refreshOnceAdmission := func() (ExaminerAdmissionSnapshot, error) {
+			billingErr := f.refreshStaleDatedCharges(ctx, l, answeredMarkets, f.now())
 			now := f.now()
-			billingErr := f.refreshStaleDatedCharges(ctx, l, answeredMarkets, now)
 			f.reconcileStaleWorkerRentals(workerView, now)
 			if billingErr != nil {
 				var bcErr *billingCoverageError
@@ -1396,18 +1396,301 @@ func cmdUpRentals(ctx context.Context, f *Fleet, n int) ([]*Rental, error) {
 	return rented, err
 }
 
+// cmdDownForcedNamed attempts an immediate, provider-scoped forced shutdown for handles/contract
+// IDs already recorded in local fleet.json without touching unrelated markets (e.g. a rate-limited
+// Lium account) or waiting on the Stet coordinator's /admin/work endpoint. It returns any
+// requested handles not found locally so cmdDown can fall back to a broader lookup for those alone.
+func cmdDownForcedNamed(ctx context.Context, f *Fleet, handles []string) (remaining []string, handledAll bool, err error) {
+	if len(handles) == 0 {
+		return nil, false, nil
+	}
+	if !f.fixed {
+		if rerr := f.refresh(); rerr != nil {
+			return handles, false, nil
+		}
+	}
+	l, lerr := f.readLedger()
+	if lerr != nil || l == nil {
+		return handles, false, nil
+	}
+	var bookkeepingErr error
+	flushed := false
+	if !f.o.DryRun && len(l.PendingSpends) > 0 {
+		var ferr error
+		flushed, ferr = f.flushPendingSpends(l)
+		if ferr != nil {
+			bookkeepingErr = errors.Join(bookkeepingErr, ferr)
+		}
+	}
+	spentSum, serr := f.readSpentSummaryWithPending(l)
+	if serr != nil {
+		bookkeepingErr = errors.Join(bookkeepingErr, serr)
+	}
+	want := map[string]bool{}
+	for _, h := range handles {
+		if h != "" {
+			want[h] = true
+		}
+	}
+	matchedPodKeySet := map[string]bool{}
+	var matchedPodKeys []string
+	matchedWant := map[string]bool{}
+	for key, rec := range l.Pods {
+		if rec == nil {
+			continue
+		}
+		if spentSum != nil && spentSum.hasContract(rec.market(), rec.ID) {
+			continue
+		}
+		if want[rec.Handle] || want[rec.ID] {
+			matchedPodKeySet[key] = true
+			matchedPodKeys = append(matchedPodKeys, key)
+			if want[rec.Handle] {
+				matchedWant[rec.Handle] = true
+			}
+			if want[rec.ID] {
+				matchedWant[rec.ID] = true
+			}
+		}
+	}
+	pendingOnlyWant := map[string]bool{}
+	for _, pr := range l.Pending {
+		if pr == nil || (spentSum != nil && spentSum.byPendingID[pr.ID]) {
+			continue
+		}
+		if want[pr.Handle] && !matchedWant[pr.Handle] {
+			pendingOnlyWant[pr.Handle] = true
+		}
+		if want[pr.ID] && !matchedWant[pr.ID] {
+			pendingOnlyWant[pr.ID] = true
+		}
+	}
+	for _, h := range handles {
+		if h != "" && !matchedWant[h] {
+			remaining = append(remaining, h)
+		}
+	}
+	if len(matchedPodKeys) == 0 {
+		if flushed && !f.o.DryRun {
+			_ = f.writeLedger(l)
+		}
+		return handles, false, nil
+	}
+
+	targetMarketSet := map[string]bool{}
+	for _, key := range matchedPodKeys {
+		if rec := l.Pods[key]; rec != nil {
+			targetMarketSet[rec.market()] = true
+		}
+	}
+	targetMarkets := make([]string, 0, len(targetMarketSet))
+	for mName := range targetMarketSet {
+		targetMarkets = append(targetMarkets, mName)
+	}
+	sort.Strings(targetMarkets)
+
+	now := f.now()
+	byKey := map[string]*Rental{}
+	for _, mName := range targetMarkets {
+		m := f.market(mName)
+		if m == nil {
+			continue
+		}
+		rs, merr := m.Rentals(ctx)
+		if merr != nil {
+			f.say("could not refresh %s before forced shutdown (%v); attempting direct termination of recorded contract(s)", marketTitle(mName), merr)
+			bookkeepingErr = errors.Join(bookkeepingErr, fmt.Errorf("refreshing %s listing before forced shutdown: %w", marketTitle(mName), merr))
+			continue
+		}
+		for i := range rs {
+			if rs[i].Market == "" {
+				rs[i].Market = mName
+			}
+			key := ledgerKey(rs[i].Market, rs[i].ID)
+			if betterRental(byKey[key], &rs[i]) {
+				cp := rs[i]
+				byKey[key] = &cp
+			}
+		}
+		// Include any extra live/stopped/unknown contract on this same target market matching a
+		// requested handle/ID so all contracts for the handle on that provider end together.
+		for key, p := range byKey {
+			if p == nil || p.Market != mName || matchedPodKeySet[key] {
+				continue
+			}
+			if !p.live() && p.State != "stopped" {
+				continue
+			}
+			if spentSum != nil && spentSum.hasContract(p.Market, p.ID) {
+				continue
+			}
+			if !want[p.Name] && !want[p.ID] {
+				continue
+			}
+			if pendingOnlyWant[p.Name] || pendingOnlyWant[p.ID] {
+				continue
+			}
+			if l.Pods[key] == nil {
+				cost := 0.0
+				if validRate(p.Price) {
+					cost = p.Price
+				}
+				start := p.Created
+				if start.IsZero() {
+					start = now
+				}
+				replicas := 0
+				if p.live() && p.Replicas > 1 {
+					replicas = p.Replicas
+				}
+				l.Pods[key] = &podRecord{
+					ID: p.ID, Market: p.Market, Handle: p.Name, Host: p.Host, GPU: p.Card, Replicas: replicas,
+					Cost: cost, SpendRate: p.BillablePrice, HasSpendRate: p.Market == "salad" && p.HasBillablePrice && (p.BillableReplicas == 0 || validRate(p.BillablePrice)),
+					DiskCost: max(0, p.DiskCost), DiskCostUnknown: p.DiskCostUnknown,
+					FixedCost: max(0, p.FixedCost), FixedCostEstimated: p.FixedCostEstimated,
+					PartialCost: p.PartialRate || p.State == "stopped",
+					Start:       start, Alive: now, Tracked: true, Stopped: p.State == "stopped", Offline: p.State == "stopped" && p.Offline,
+				}
+			}
+			matchedPodKeySet[key] = true
+			matchedPodKeys = append(matchedPodKeys, key)
+			if want[p.Name] {
+				matchedWant[p.Name] = true
+			}
+			if want[p.ID] {
+				matchedWant[p.ID] = true
+			}
+		}
+	}
+	remaining = remaining[:0]
+	for _, h := range handles {
+		if h != "" && !matchedWant[h] {
+			remaining = append(remaining, h)
+		}
+	}
+	sort.Strings(matchedPodKeys)
+
+	keyByHandle := map[string]*Key{}
+	for _, k := range f.keys {
+		keyByHandle[k.Handle] = k
+	}
+	workersByHandle := map[string]*Worker{}
+	workerFor := func(handle string) *Worker {
+		if handle == "" {
+			return nil
+		}
+		if wk, ok := workersByHandle[handle]; ok {
+			return wk
+		}
+		k := keyByHandle[handle]
+		if k == nil {
+			return nil
+		}
+		wk := &Worker{Key: k}
+		workersByHandle[handle] = wk
+		return wk
+	}
+
+	var endings []Ending
+	alreadyGoneWorkers := map[string]*Worker{}
+	goneChanged := false
+	for _, key := range matchedPodKeys {
+		rec := l.Pods[key]
+		if rec == nil {
+			continue
+		}
+		handle := rec.Handle
+		if handle == "" {
+			handle = rec.ID
+		}
+		wk := workerFor(rec.Handle)
+		p := byKey[key]
+		if p != nil && (p.State == "gone" || p.State == "ended") {
+			statusWord := strings.ToLower(p.Status)
+			if statusWord == "" {
+				statusWord = p.State
+			}
+			if f.o.DryRun {
+				f.say("would end %s: its market already has it %s", handle, statusWord)
+				continue
+			}
+			reconcileRentalRateAt(rec, p, now)
+			rec.Gone = true
+			rec.Why = "its market already has it " + statusWord
+			endAt := resolveStopTime(rec.Start, now, p.EndedAt)
+			if rerr := f.retire(l, key, endAt); rerr != nil {
+				f.say("ended %s on %s (its market already has it %s), but retiring to spent.jsonl failed: %v", handle, marketTitle(rec.market()), statusWord, rerr)
+				bookkeepingErr = errors.Join(bookkeepingErr, rerr)
+			} else {
+				f.event(p, handle, "gone", rec.Why)
+				f.say("ended %s: its market already has it %s", handle, statusWord)
+			}
+			goneChanged = true
+			if wk != nil {
+				alreadyGoneWorkers[rec.Handle] = wk
+			}
+			continue
+		}
+		var targetRental *Rental
+		if p != nil {
+			reconcileRentalRateAt(rec, p, now)
+			if p.live() {
+				rec.markLiveAt(now, p.ResumedAt)
+			} else if p.State == "stopped" {
+				rec.markStoppedStateAt(now, p.StoppedAt, p.Offline)
+			}
+			cp := *p
+			targetRental = &cp
+		} else {
+			rr := recordedRental(rec, "as recorded")
+			targetRental = &rr
+		}
+		if wk != nil {
+			if wk.Rental == nil {
+				wk.Rental = targetRental
+			} else {
+				wk.ExtraRentals = append(wk.ExtraRentals, targetRental)
+			}
+		}
+		endings = append(endings, Ending{Worker: wk, Rental: targetRental, Why: "ended by hand", Forced: true})
+	}
+
+	targetView := &View{Ledger: l, UnconfirmedKeys: map[string]bool{}, UnknownRateKeys: map[string]string{}}
+	var endErr, writeErr error
+	if len(endings) > 0 {
+		endErr, writeErr = f.endWithResults(ctx, targetView, endings)
+	} else if (flushed || goneChanged) && !f.o.DryRun {
+		writeErr = f.writeLedger(l)
+	}
+	for _, wk := range alreadyGoneWorkers {
+		if wk != nil && wk.Rental == nil {
+			f.release(ctx, []*Worker{wk})
+		}
+	}
+	return remaining, len(remaining) == 0, errors.Join(endErr, writeErr, bookkeepingErr)
+}
+
 func cmdDown(ctx context.Context, f *Fleet, force bool, handles []string) error {
 	unlock, err := f.lock(time.Minute)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	var targetedErr error
+	if force && len(handles) > 0 {
+		rem, done, terr := cmdDownForcedNamed(ctx, f, handles)
+		if done {
+			return terr
+		}
+		targetedErr = terr
+		handles = rem
+	}
 	// Teardown must proceed independently of provider billing sync, Retry-After backoffs,
-	// unrelated examiner bookkeeping, and temporary spent.jsonl write errors (whose terminal
-	// records are staged into writable fleet.json).
-	v, lookErr := f.lookWithOptions(ctx, false, false)
+	// unrelated examiner bookkeeping, temporary spent.jsonl write errors (whose terminal records
+	// are staged into writable fleet.json), and (when --force) Stet coordinator outages.
+	v, lookErr := f.lookWithOptionsMode(ctx, false, false, force)
 	if lookErr != nil && !isSpendJournalWriteOnly(lookErr) {
-		return lookErr
+		return errors.Join(targetedErr, lookErr)
 	}
 	want, found := map[string]bool{}, map[string]bool{}
 	for _, h := range handles {
@@ -1489,7 +1772,7 @@ func cmdDown(ctx context.Context, f *Fleet, force bool, handles []string) error 
 		f.say("nothing to end")
 	}
 	endErr, writeErr := f.endWithResults(ctx, v, endings)
-	return errors.Join(lookErr, endErr, writeErr)
+	return errors.Join(targetedErr, lookErr, endErr, writeErr)
 }
 
 // cmdWorkersResolve reconciles unresolved pending worker create reservations AND persisted
@@ -1885,6 +2168,7 @@ func cmdWorkersResolve(ctx context.Context, f *Fleet, end bool, clearIDs ...stri
 				f.say("would clear verified pending worker reservation %s (%s on %s, $%.2f/h)", id, pr.Handle, marketTitle(pr.Market), pr.Cost)
 				continue
 			}
+			f.preserveOtherPendingCandidateTransfers(l, pr, "", now)
 			delete(l.Pending, id)
 			changed = true
 			f.say("cleared pending worker reservation %s (%s on %s) via --clear", id, pr.Handle, marketTitle(pr.Market))
@@ -1924,6 +2208,7 @@ func cmdWorkersResolve(ctx context.Context, f *Fleet, end bool, clearIDs ...stri
 				f.say("would clear verified duplicate pending worker reservation %s (%s on %s)", id, pr.Handle, marketTitle(pr.Market))
 				continue
 			}
+			f.preserveOtherPendingCandidateTransfers(l, pr, "", now)
 			delete(l.Pending, id)
 			changed = true
 			f.say("cleared pending worker reservation %s (%s on %s) via --clear", id, pr.Handle, marketTitle(pr.Market))
@@ -1966,7 +2251,8 @@ func cmdWorkersResolve(ctx context.Context, f *Fleet, end bool, clearIDs ...stri
 			}
 			rec := &podRecord{
 				ID: p.ID, Market: p.Market, Handle: pr.Handle, GPU: gpu, Cloud: pr.Cloud, PendingID: pr.ID,
-				Cost: pr.Cost, DiskCost: pr.DiskCost, TransferCost: pr.TransferCost,
+				Cost: pr.Cost, SpendRate: p.BillablePrice, HasSpendRate: p.Market == "salad" && p.HasBillablePrice && (p.BillableReplicas == 0 || validRate(p.BillablePrice)),
+				DiskCost: pr.DiskCost, TransferCost: pr.TransferCost,
 				FixedCost: pr.FixedCost, FixedCostEstimated: pr.FixedCostEstimated,
 				PartialCost: !validRate(pr.Cost), Start: start, Alive: now, Tracked: true, Gone: true,
 				Why:    "its market already has it " + statusWord,
@@ -1980,12 +2266,14 @@ func cmdWorkersResolve(ctx context.Context, f *Fleet, end bool, clearIDs ...stri
 				if ps := l.PendingSpends[key]; ps != nil {
 					spentSum.addRecord(*ps)
 				}
+				f.preserveOtherPendingCandidateTransfers(l, pr, p.ID, now)
 				changed = true
 				if firstErr == nil {
 					firstErr = rerr
 				}
 				continue
 			}
+			f.preserveOtherPendingCandidateTransfers(l, pr, p.ID, now)
 			delete(l.Pending, id)
 			changed = true
 			f.event(p, pr.Handle, "gone", rec.Why)
@@ -2015,7 +2303,8 @@ func cmdWorkersResolve(ctx context.Context, f *Fleet, end bool, clearIDs ...stri
 		}
 		rec := &podRecord{
 			ID: p.ID, Market: p.Market, Handle: pr.Handle, GPU: gpu, Cloud: pr.Cloud, PendingID: pr.ID,
-			Cost: pr.Cost, DiskCost: pr.DiskCost, TransferCost: pr.TransferCost,
+			Cost: pr.Cost, SpendRate: p.BillablePrice, HasSpendRate: p.Market == "salad" && p.HasBillablePrice && (p.BillableReplicas == 0 || validRate(p.BillablePrice)),
+			DiskCost: pr.DiskCost, TransferCost: pr.TransferCost,
 			FixedCost: pr.FixedCost, FixedCostEstimated: pr.FixedCostEstimated,
 			PartialCost: !validRate(pr.Cost),
 			Start:       start, Alive: alive, StoppedAt: stoppedAt, StoppedSeen: stoppedSeen, Tracked: true, Stopped: p.State == "stopped", Offline: p.State == "stopped" && p.Offline,
@@ -2029,6 +2318,7 @@ func cmdWorkersResolve(ctx context.Context, f *Fleet, end bool, clearIDs ...stri
 				continue
 			}
 			l.Pods[key] = rec
+			f.preserveOtherPendingCandidateTransfers(l, pr, p.ID, now)
 			delete(l.Pending, id)
 			changed = true
 			f.event(p, pr.Handle, "rented", "adopted via workers resolve")
@@ -2046,6 +2336,7 @@ func cmdWorkersResolve(ctx context.Context, f *Fleet, end bool, clearIDs ...stri
 			// terminating this exact contract until deletion or confirmed absence.
 			rec.Terminating = true
 			l.Pods[key] = rec
+			f.preserveOtherPendingCandidateTransfers(l, pr, p.ID, now)
 			delete(l.Pending, id)
 			changed = true
 			f.say("could not end pending worker %s (%s on %s): %v (persisted as terminating in fleet.json; retry `stet-cloud workers resolve --end`)",
@@ -2065,6 +2356,7 @@ func cmdWorkersResolve(ctx context.Context, f *Fleet, end bool, clearIDs ...stri
 				firstErr = rerr
 			}
 		}
+		f.preserveOtherPendingCandidateTransfers(l, pr, p.ID, now)
 		delete(l.Pending, id)
 		changed = true
 		f.say("ended pending worker %s (%s on %s)", pr.Handle, p.ID, marketTitle(p.Market))

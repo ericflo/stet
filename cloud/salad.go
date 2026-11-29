@@ -206,7 +206,34 @@ func (m *saladMarket) Rent(ctx context.Context, o Offer, l Launch) (*Rental, err
 	if err != nil {
 		return nil, err
 	}
-	return &Rental{Market: "salad", ID: name, Name: l.Name, Card: o.Card, Price: o.Price, State: "starting", Status: out.CurrentState.Status, Created: time.Now()}, nil
+	state := saladState(out.CurrentState.Status)
+	if state == "" || state == "unknown" {
+		state = "starting"
+	}
+	r := &Rental{Market: "salad", ID: name, Name: l.Name, Card: o.Card, Price: o.Price, State: state, Status: out.CurrentState.Status, Created: time.Now()}
+	if out.CurrentState.Counts != nil {
+		running := max(0, out.CurrentState.Counts.Running)
+		r.BillableReplicas = running
+		if running == 0 || validRate(o.Price) {
+			r.HasBillablePrice = true
+			if validRate(o.Price) {
+				r.BillablePrice = o.Price * float64(running)
+			}
+		}
+	} else if state == "starting" || state == "stopped" {
+		// Salad does not bill container instances while allocating/creating before entering running.
+		r.HasBillablePrice = true
+		r.BillableReplicas = 0
+		r.BillablePrice = 0
+	}
+	return r, nil
+}
+
+type saladStatusCounts struct {
+	Allocating int `json:"allocating_count"`
+	Creating   int `json:"creating_count"`
+	Running    int `json:"running_count"`
+	Stopping   int `json:"stopping_count"`
 }
 
 // saladGroup is one container group, of the fields read here.
@@ -218,14 +245,9 @@ type saladGroup struct {
 	Priority     string    `json:"priority"`
 	CreateTime   time.Time `json:"create_time"`
 	CurrentState struct {
-		Status      string  `json:"status"`
-		Description *string `json:"description"`
-		Counts      struct {
-			Allocating int `json:"allocating_count"`
-			Creating   int `json:"creating_count"`
-			Running    int `json:"running_count"`
-			Stopping   int `json:"stopping_count"`
-		} `json:"instance_status_counts"`
+		Status      string             `json:"status"`
+		Description *string            `json:"description"`
+		Counts      *saladStatusCounts `json:"instance_status_counts"`
 	} `json:"current_state"`
 	Container struct {
 		Resources struct {
@@ -247,7 +269,11 @@ func saladState(status string) string {
 }
 
 func saladGroupRental(g saladGroup, byID map[string]saladClass) Rental {
-	c := g.CurrentState.Counts
+	var c saladStatusCounts
+	hasCounts := g.CurrentState.Counts != nil
+	if hasCounts {
+		c = *g.CurrentState.Counts
+	}
 	active := max(0, c.Allocating) + max(0, c.Creating) + max(0, c.Running) + max(0, c.Stopping)
 	state := saladState(g.CurrentState.Status)
 	if active > 0 && state != "starting" {
@@ -306,6 +332,24 @@ func saladGroupRental(g saladGroup, byID map[string]saladClass) Rental {
 	}
 	if validRate(unitPrice) {
 		r.Price = unitPrice * float64(replicas)
+	}
+	// Salad bills only container instances in the "running" state (not allocating/creating/stopping),
+	// while requested Replicas and prospective Price still reserve admission slots and hourly headroom.
+	// Only mark HasBillablePrice=true when running_count==0 or unitPrice is known so an unpriced
+	// running group is never frozen as a $0/h ZeroBilled segment.
+	if hasCounts {
+		r.BillableReplicas = max(0, c.Running)
+		if r.BillableReplicas == 0 {
+			r.HasBillablePrice = true
+			r.BillablePrice = 0
+		} else if validRate(unitPrice) {
+			r.HasBillablePrice = true
+			r.BillablePrice = unitPrice * float64(r.BillableReplicas)
+		}
+	} else if state == "starting" || state == "stopped" {
+		r.HasBillablePrice = true
+		r.BillableReplicas = 0
+		r.BillablePrice = 0
 	}
 	if missingClassPrice {
 		r.PartialRate = true

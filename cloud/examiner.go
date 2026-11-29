@@ -405,6 +405,11 @@ func fleetLedgerHasVastBillingSupport(home string) bool {
 			return true
 		}
 	}
+	for ck, rts := range l.RetiredTransfers {
+		if strings.HasPrefix(ck, "vast:") && rts != nil && len(rts.Dated) > 0 {
+			return true
+		}
+	}
 	for _, ex := range l.Examiners {
 		if ex != nil && len(ex.DatedTransfer) > 0 {
 			return true
@@ -4403,6 +4408,7 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 	preNow := e.now()
 	_, _, preAccrued := snapshotFromState(saved, e.home, preNow, e.cfg.Timeout, e.cfg.MaxPrice)
 	prevUnresolved := append([]ExaminerInstance(nil), saved.Unresolved...)
+	listReqStart := e.now()
 	rawInsts, err := e.prov.ListExaminers(ctx)
 	if err != nil {
 		e.teardownKnownDueOnListErr(ctx, saved, needRound == "", e.now())
@@ -4411,7 +4417,7 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 	insts := filterOwnedExaminers(rawInsts, owner, saved.InstanceID, saved.ReservedLabel, saved.Unresolved)
 	fleetExaminers := readFleetExaminers(e.home)
 	now := e.now()
-	listedAt := now
+	listedAt := listReqStart
 	prevUnresolved = mergeFleetExaminersIntoUnresolved(prevUnresolved, fleetExaminers)
 	saved.Unresolved = cloneExaminerInstances(prevUnresolved)
 	savedTermInst, savedFleetTerm := mergeFleetExaminerIntoSaved(&saved, fleetExaminers[saved.InstanceID], now)
@@ -5327,47 +5333,63 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 				SpentToday:    freshSpent,
 			}, nil
 		}
-		if listedAt.IsZero() || at.Sub(listedAt) >= billingStaleAfter || !startOfDay(at).Equal(startOfDay(listedAt)) {
-			freshRaw, lerr := e.prov.ListExaminers(ctx)
-			if lerr != nil {
-				e.say("not renting examiner GPU for %s: listing examiner instances before rent failed (%v)", needRound, lerr)
-				return ExaminerAdmissionSnapshot{}, fmt.Errorf("listing examiner instances before rent: %w", lerr)
+		for pass := 0; pass < 2; pass++ {
+			at = e.now()
+			if listedAt.IsZero() || at.Sub(listedAt) >= billingStaleAfter || !startOfDay(at).Equal(startOfDay(listedAt)) {
+				listReqStart := e.now()
+				freshRaw, lerr := e.prov.ListExaminers(ctx)
+				if lerr != nil {
+					e.say("not renting examiner GPU for %s: listing examiner instances before rent failed (%v)", needRound, lerr)
+					return ExaminerAdmissionSnapshot{}, fmt.Errorf("listing examiner instances before rent: %w", lerr)
+				}
+				listedAt = listReqStart
+				lastExLive = 0
+				lastExHourly = 0
+				for _, ex := range filterOwnedExaminers(freshRaw, owner, saved.InstanceID, saved.ReservedLabel, saved.Unresolved) {
+					if ex.State == "gone" || ex.State == "ended" || justEndedIDs[ex.ID] || spentHasExaminer(e.home, ex.ID) {
+						continue
+					}
+					lastExLive++
+					if validRate(ex.Price) {
+						lastExHourly += ex.Price
+					} else {
+						lastExHourly += e.fallbackHourlyRate()
+					}
+				}
 			}
-			listedAt = at
-			lastExLive = 0
-			lastExHourly = 0
-			for _, ex := range filterOwnedExaminers(freshRaw, owner, saved.InstanceID, saved.ReservedLabel, saved.Unresolved) {
-				if ex.State == "gone" || ex.State == "ended" || justEndedIDs[ex.ID] || spentHasExaminer(e.home, ex.ID) {
-					continue
+			at = e.now()
+			if chargesSyncedAt.IsZero() || at.Sub(chargesSyncedAt) >= billingStaleAfter || !startOfDay(at).Equal(startOfDay(chargesSyncedAt)) {
+				billReqStart := e.now()
+				retryInsts := make([]ExaminerInstance, len(endedTracks))
+				for i := range endedTracks {
+					retryInsts[i] = endedTracks[i].inst
 				}
-				lastExLive++
-				if validRate(ex.Price) {
-					lastExHourly += ex.Price
-				} else {
-					lastExHourly += e.fallbackHourlyRate()
+				sc, serr := e.syncDatedCharges(ctx, &saved, retryInsts, billReqStart)
+				chargesSyncErr = serr
+				for i := range endedTracks {
+					endedTracks[i].inst = retryInsts[i]
 				}
+				if serr == nil {
+					chargesSyncedAt = billReqStart
+					if sc && !e.dryRun && loadErr == nil {
+						e.mu.RLock()
+						stCopy := e.cloneStateLocked()
+						e.mu.RUnlock()
+						_ = e.saveState(&stCopy)
+					}
+				}
+			}
+			at = e.now()
+			listExpired := listedAt.IsZero() || at.Sub(listedAt) >= billingStaleAfter || !startOfDay(at).Equal(startOfDay(listedAt))
+			billExpired := chargesSyncedAt.IsZero() || at.Sub(chargesSyncedAt) >= billingStaleAfter || !startOfDay(at).Equal(startOfDay(chargesSyncedAt))
+			if !listExpired && (!billExpired || chargesSyncErr != nil) {
+				break
+			}
+			if pass == 1 && listExpired {
+				return ExaminerAdmissionSnapshot{}, &billingCoverageError{Market: "vast", Inventory: true, Err: errors.New("Vast.ai examiner listing snapshot expired before admission")}
 			}
 		}
-		if chargesSyncedAt.IsZero() || at.Sub(chargesSyncedAt) >= billingStaleAfter || !startOfDay(at).Equal(startOfDay(chargesSyncedAt)) {
-			retryInsts := make([]ExaminerInstance, len(endedTracks))
-			for i := range endedTracks {
-				retryInsts[i] = endedTracks[i].inst
-			}
-			sc, serr := e.syncDatedCharges(ctx, &saved, retryInsts, at)
-			chargesSyncErr = serr
-			for i := range endedTracks {
-				endedTracks[i].inst = retryInsts[i]
-			}
-			if serr == nil {
-				chargesSyncedAt = at
-				if sc && !e.dryRun && loadErr == nil {
-					e.mu.RLock()
-					stCopy := e.cloneStateLocked()
-					e.mu.RUnlock()
-					_ = e.saveState(&stCopy)
-				}
-			}
-		}
+		at = e.now()
 		e.mu.RLock()
 		curSt := e.cloneStateLocked()
 		e.mu.RUnlock()
@@ -5380,9 +5402,13 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 			}
 		}
 		tot := max(0, budget.SpentToday-preAccrued) + endedToday + extraEnded + postAccrued
-		if budget.DailyBudget > 0 && tot < budget.DailyBudget && chargesSyncErr != nil && (chargesSyncedAt.IsZero() || at.Sub(chargesSyncedAt) >= billingStaleAfter || !startOfDay(at).Equal(startOfDay(chargesSyncedAt))) {
+		if budget.DailyBudget > 0 && tot < budget.DailyBudget && (chargesSyncedAt.IsZero() || at.Sub(chargesSyncedAt) >= billingStaleAfter || !startOfDay(at).Equal(startOfDay(chargesSyncedAt))) {
 			if curSt.InstanceID != "" || len(curSt.Unresolved) > 0 || len(curSt.PendingSpends) > 0 || len(endedQueue) > 0 || len(endedTracks) > 0 {
-				return ExaminerAdmissionSnapshot{}, &billingCoverageError{Market: "vast", Err: chargesSyncErr}
+				berr := chargesSyncErr
+				if berr == nil {
+					berr = errors.New("Vast.ai billing snapshot expired before admission")
+				}
+				return ExaminerAdmissionSnapshot{}, &billingCoverageError{Market: "vast", Err: berr}
 			}
 		}
 		return ExaminerAdmissionSnapshot{

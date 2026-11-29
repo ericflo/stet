@@ -111,6 +111,7 @@ type Fleet struct {
 	vastRentalsAnswered bool
 	vastRentalsSyncedAt time.Time
 	rentalsSyncedAt     map[string]time.Time
+	rentalsFetchedAt    map[string]time.Time
 	lastMarketRentals   map[string][]Rental
 	ledgerDirty         bool
 	ledgerMu            sync.Mutex
@@ -327,6 +328,8 @@ type podRecord struct {
 	Cloud                 string                       `json:"cloud"`
 	PendingID             string                       `json:"pending_id,omitempty"` // original pendingRent.ID when adopted/ended from l.Pending
 	Cost                  float64                      `json:"cost"`
+	SpendRate             float64                      `json:"spend_rate,omitempty"`
+	HasSpendRate          bool                         `json:"has_spend_rate,omitempty"`
 	DiskCost              float64                      `json:"disk_cost,omitempty"`
 	DiskCostUnknown       bool                         `json:"disk_cost_unknown,omitempty"`
 	TransferCost          float64                      `json:"transfer_cost,omitempty"`
@@ -1552,6 +1555,18 @@ type billingSegment struct {
 	Stopped     bool      `json:"stopped,omitempty"`
 	Offline     bool      `json:"offline,omitempty"`
 	RateUnknown bool      `json:"rate_unknown,omitempty"`
+	ZeroBilled  bool      `json:"zero_billed,omitempty"`
+}
+
+func (r podRecord) closedRunningSegment(start, end time.Time) billingSegment {
+	rate := r.runningSpendRate()
+	return billingSegment{
+		Start:      start,
+		End:        end,
+		Rate:       rate,
+		Stopped:    false,
+		ZeroBilled: r.HasSpendRate && rate <= 0,
+	}
 }
 
 func (r *podRecord) market() string {
@@ -1572,6 +1587,12 @@ const unknownStoppedFallbackRate = 0.50
 // folded into Cost for hourly cap comparisons, subtract TransferCost so daily spend bills one-time
 // startup/transfer charges once at Start plus actual ongoing hourly compute+disk without double-counting.
 func (r podRecord) runningSpendRate() float64 {
+	if r.HasSpendRate {
+		if nonNegFinite(r.SpendRate) {
+			return r.SpendRate
+		}
+		return 0
+	}
 	if !validRate(r.Cost) {
 		return 0
 	}
@@ -1678,7 +1699,7 @@ func (r *podRecord) markStoppedStateAt(now, providerStopAt time.Time, offline bo
 			stopStart = now
 		}
 		if len(r.Segments) == 0 && !r.Start.IsZero() && stopStart.After(r.Start) {
-			r.Segments = append(r.Segments, billingSegment{Start: r.Start, End: stopStart, Rate: r.runningSpendRate(), Stopped: false})
+			r.Segments = append(r.Segments, r.closedRunningSegment(r.Start, stopStart))
 		}
 		if !r.Offline && offline {
 			// Stopped -> Offline: bill attached storage conservatively through the first confirmed
@@ -1729,7 +1750,7 @@ func (r *podRecord) markStoppedStateAt(now, providerStopAt time.Time, offline bo
 		stopAt = rs
 	}
 	if !rs.IsZero() && stopAt.After(rs) {
-		r.Segments = append(r.Segments, billingSegment{Start: rs, End: stopAt, Rate: r.runningSpendRate(), Stopped: false})
+		r.Segments = append(r.Segments, r.closedRunningSegment(rs, stopAt))
 	}
 	r.Stopped = true
 	r.Offline = offline
@@ -1759,7 +1780,7 @@ func (r *podRecord) markLiveAt(now, providerResumedAt time.Time) {
 		// Backfill the initial pre-stop compute interval for legacy records persisted before
 		// Segments existed (or newly adopted stopped records that later resume).
 		if len(r.Segments) == 0 && !r.Start.IsZero() && stopStart.After(r.Start) {
-			r.Segments = append(r.Segments, billingSegment{Start: r.Start, End: stopStart, Rate: r.runningSpendRate(), Stopped: false})
+			r.Segments = append(r.Segments, r.closedRunningSegment(r.Start, stopStart))
 		}
 		lastStopped := r.StoppedSeen
 		if lastStopped.IsZero() || lastStopped.Before(stopStart) {
@@ -1813,7 +1834,7 @@ func (r podRecord) dollarsBetweenMode(from, to time.Time, retired bool) float64 
 	}
 	if len(r.Segments) > 0 {
 		for _, seg := range r.Segments {
-			if seg.Offline {
+			if seg.Offline || seg.ZeroBilled {
 				continue
 			}
 			segEnd := seg.End
@@ -1932,6 +1953,16 @@ type pendingRent struct {
 	Report             time.Time `json:"report,omitzero"`
 	Error              string    `json:"error,omitempty"`
 	KnownIDs           []string  `json:"known_ids,omitempty"`
+	CandidateIDs       []string  `json:"candidate_ids,omitempty"`
+}
+
+func addPendingCandidate(pr *pendingRent, cid string) bool {
+	if pr == nil || cid == "" || slices.Contains(pr.CandidateIDs, cid) {
+		return false
+	}
+	pr.CandidateIDs = append(pr.CandidateIDs, cid)
+	sort.Strings(pr.CandidateIDs)
+	return true
 }
 
 func (pr *pendingRent) dollarsBetween(from, to time.Time) float64 {
@@ -1946,6 +1977,7 @@ type ledger struct {
 	Pods             map[string]*podRecord                   `json:"pods"`
 	Pending          map[string]*pendingRent                 `json:"pending,omitempty"`
 	PendingSpends    map[string]*podRecord                   `json:"pending_spends,omitempty"`    // terminal worker records awaiting spent.jsonl append (keyed by ledgerKey(market, id))
+	RetiredTransfers map[string]*transferState               `json:"retired_transfers,omitempty"` // ledgerKey(market, id) -> late provider-reported transfer evidence for already-retired or ambiguous-pending contracts
 	DatedCharges     map[string]map[string]dayTransferCharge `json:"dated_charges,omitempty"`     // ledgerKey(market, id) -> YYYY-MM-DD -> provider-dated bandwidth charges for owned contracts
 	BillingSupported map[string]bool                         `json:"billing_supported,omitempty"` // markets whose dated billing endpoint previously answered 200
 	ExaminerLabels   map[string]string                       `json:"examiner_labels,omitempty"`   // exact Vast.ai reserved examiner label -> contract ID persisted across listing omissions & restarts
@@ -2017,7 +2049,7 @@ func mergePodRecordMonotonic(dst, src *podRecord, now time.Time) {
 	case isSalad && srcNewer:
 		// Resizable Salad groups record closed prior-rate segments before changing replica count or
 		// confirmed class pricing, so a strictly newer Salad snapshot owns the current replica count,
-		// active rate, and partial-rate status.
+		// active prospective/billable rates, and partial-rate status.
 		dst.Replicas = src.Replicas
 		if validRate(src.Cost) {
 			dst.Cost = src.Cost
@@ -2030,6 +2062,12 @@ func mergePodRecordMonotonic(dst, src *podRecord, now time.Time) {
 			if src.PartialCost {
 				dst.PartialCost = true
 			}
+		}
+		dst.HasSpendRate = src.HasSpendRate
+		if src.HasSpendRate {
+			dst.SpendRate = max(0, src.SpendRate)
+		} else {
+			dst.SpendRate = 0
 		}
 	case isSalad && dstNewer:
 		// dst already has a strictly newer Salad timeline (e.g. scaled down with closed prior-rate
@@ -2236,6 +2274,32 @@ func mergeUnflushedLedger(dst, src *ledger, spentSum *spentSummary, allowInsert 
 			}
 		}
 	}
+	for id, pr := range src.Pending {
+		if pr == nil || len(pr.CandidateIDs) == 0 {
+			continue
+		}
+		if cur := dst.Pending[id]; cur != nil {
+			for _, cid := range pr.CandidateIDs {
+				addPendingCandidate(cur, cid)
+			}
+		}
+	}
+	for ck, rts := range src.RetiredTransfers {
+		if rts == nil {
+			continue
+		}
+		if dst.RetiredTransfers == nil {
+			dst.RetiredTransfers = map[string]*transferState{}
+		}
+		if cur := dst.RetiredTransfers[ck]; cur != nil {
+			cp := cur.clone()
+			cp.mergeState(*rts, false, "gone", time.Time{}, now)
+			dst.RetiredTransfers[ck] = &cp
+		} else {
+			cp := rts.clone()
+			dst.RetiredTransfers[ck] = &cp
+		}
+	}
 	for market, ok := range src.BillingSupported {
 		if !ok || market == "" {
 			continue
@@ -2324,6 +2388,17 @@ func keepAbsentUnflushed(unflushed, written *ledger) *ledger {
 		ensure()
 		rem.Pods[key] = clonePodRecord(sp)
 	}
+	for ck, rts := range unflushed.RetiredTransfers {
+		if rts == nil || (written != nil && written.RetiredTransfers[ck] != nil) {
+			continue
+		}
+		ensure()
+		if rem.RetiredTransfers == nil {
+			rem.RetiredTransfers = map[string]*transferState{}
+		}
+		cp := rts.clone()
+		rem.RetiredTransfers[ck] = &cp
+	}
 	for id, ex := range unflushed.Examiners {
 		if id == "" || ex == nil || (written != nil && written.Examiners[id] != nil) {
 			continue
@@ -2404,6 +2479,25 @@ func (f *Fleet) retainFailedLedger(l *ledger) {
 		f.unflushedLedger = &ledger{Pods: map[string]*podRecord{}, Pending: map[string]*pendingRent{}}
 	}
 	mergeUnflushedLedger(f.unflushedLedger, l, spentSum, true, now)
+	for id, pr := range l.Pending {
+		if pr == nil || len(pr.CandidateIDs) == 0 {
+			continue
+		}
+		if spentSum != nil && spentSum.byPendingID[id] {
+			continue
+		}
+		if f.unflushedLedger.Pending == nil {
+			f.unflushedLedger.Pending = map[string]*pendingRent{}
+		}
+		cur := f.unflushedLedger.Pending[id]
+		if cur == nil {
+			cur = &pendingRent{ID: id, Market: pr.Market}
+			f.unflushedLedger.Pending[id] = cur
+		}
+		for _, cid := range pr.CandidateIDs {
+			addPendingCandidate(cur, cid)
+		}
+	}
 }
 
 func (f *Fleet) readLedger() (*ledger, error) {
@@ -2492,7 +2586,12 @@ func (f *Fleet) writeLedger(l *ledger) error {
 					delete(unverified.Examiners, id)
 				}
 			}
-			if len(unverified.Pods) == 0 && len(unverified.PendingSpends) == 0 && len(unverified.Examiners) == 0 {
+			for ck := range unverified.RetiredTransfers {
+				if f.unflushedLedger.RetiredTransfers[ck] == nil {
+					delete(unverified.RetiredTransfers, ck)
+				}
+			}
+			if len(unverified.Pods) == 0 && len(unverified.PendingSpends) == 0 && len(unverified.Examiners) == 0 && len(unverified.RetiredTransfers) == 0 {
 				unverified = nil
 			}
 		}
@@ -2772,10 +2871,16 @@ func reconcileRentalRateAt(r *podRecord, p *Rental, now time.Time) bool {
 	prevReplicas := r.Replicas
 	oldEffReplicas := max(1, r.Replicas)
 	newEffReplicas := max(1, p.Replicas)
+	prevCost, prevPartial := r.Cost, r.PartialCost
+	prevSpendRate, prevHasSpendRate := r.runningSpendRate(), r.HasSpendRate
 	closeRunningSegment := func() {
-		oldRate := r.runningSpendRate()
-		if !validRate(oldRate) {
+		if !validRate(prevSpendRate) && !(prevHasSpendRate && prevSpendRate == 0) {
 			return
+		}
+		seg := billingSegment{
+			Rate:       prevSpendRate,
+			Stopped:    false,
+			ZeroBilled: prevHasSpendRate && prevSpendRate <= 0,
 		}
 		if r.Stopped {
 			if len(r.Segments) == 0 && !r.Start.IsZero() {
@@ -2784,7 +2889,8 @@ func reconcileRentalRateAt(r *podRecord, p *Rental, now time.Time) bool {
 					stopStart = now
 				}
 				if stopStart.After(r.Start) {
-					r.Segments = append(r.Segments, billingSegment{Start: r.Start, End: stopStart, Rate: oldRate, Stopped: false})
+					seg.Start, seg.End = r.Start, stopStart
+					r.Segments = append(r.Segments, seg)
 					changed = true
 				}
 			}
@@ -2792,7 +2898,8 @@ func reconcileRentalRateAt(r *podRecord, p *Rental, now time.Time) bool {
 		}
 		rs := r.currentRunStart()
 		if !rs.IsZero() && now.After(rs) {
-			r.Segments = append(r.Segments, billingSegment{Start: rs, End: now, Rate: oldRate, Stopped: false})
+			seg.Start, seg.End = rs, now
+			r.Segments = append(r.Segments, seg)
 			r.ResumeAt = now
 			changed = true
 		}
@@ -2807,7 +2914,6 @@ func reconcileRentalRateAt(r *podRecord, p *Rental, now time.Time) bool {
 	if r.Replicas != prevReplicas {
 		changed = true
 	}
-	prevCost, prevPartial := r.Cost, r.PartialCost
 	switch {
 	case validRate(p.Price) && !p.PartialRate:
 		eff := p.Price + missingTransfer
@@ -2815,10 +2921,10 @@ func reconcileRentalRateAt(r *podRecord, p *Rental, now time.Time) bool {
 			eff = p.BasePrice + r.DiskCost + r.TransferCost
 		}
 		if p.Market == "salad" && p.live() {
-			// Resizable Salad groups close the prior running interval at the old aggregate rate
+			// Resizable Salad groups close the prior running interval at the old billable rate
 			// when replica count or confirmed class pricing changes, then apply the new aggregate
 			// rate going forward (including after scale-down).
-			if validRate(r.Cost) && (newEffReplicas != oldEffReplicas || (!r.PartialCost && math.Abs(eff-r.Cost) > 1e-9) || (r.PartialCost && eff < r.Cost-1e-9)) {
+			if (validRate(r.Cost) || (r.HasSpendRate && r.SpendRate == 0)) && (newEffReplicas != oldEffReplicas || (!r.PartialCost && math.Abs(eff-r.Cost) > 1e-9) || (r.PartialCost && eff < r.Cost-1e-9)) {
 				closeRunningSegment()
 			}
 			r.Cost = eff
@@ -2848,7 +2954,7 @@ func reconcileRentalRateAt(r *podRecord, p *Rental, now time.Time) bool {
 			p.Price = eff
 			p.PartialRate = false
 		} else {
-			if p.Market == "salad" && p.live() && validRate(r.Cost) && (newEffReplicas != oldEffReplicas || !r.PartialCost) {
+			if p.Market == "salad" && p.live() && (validRate(r.Cost) || (r.HasSpendRate && r.SpendRate == 0)) && (newEffReplicas != oldEffReplicas || !r.PartialCost) {
 				closeRunningSegment()
 			}
 			eff := reconstructed
@@ -2884,6 +2990,37 @@ func reconcileRentalRateAt(r *podRecord, p *Rental, now time.Time) bool {
 			p.PartialRate = r.PartialCost
 		} else {
 			p.Price = 0
+		}
+	}
+	if p.Market == "salad" && p.live() {
+		newHasSpendRate := false
+		newSpendRate := 0.0
+		if p.HasBillablePrice {
+			newSpendRate = max(0, p.BillablePrice)
+			if p.BillableReplicas > 0 && validRate(r.Cost) {
+				scaled := r.Cost * float64(p.BillableReplicas) / float64(newEffReplicas)
+				if scaled > newSpendRate {
+					newSpendRate = scaled
+				}
+			}
+			if p.BillableReplicas == 0 || validRate(newSpendRate) {
+				newHasSpendRate = true
+			}
+		}
+		effNewSpend := newSpendRate
+		if !newHasSpendRate {
+			effNewSpend = r.Cost
+		}
+		if newHasSpendRate != prevHasSpendRate || math.Abs(effNewSpend-prevSpendRate) > 1e-9 {
+			fractionChanged := (prevHasSpendRate && prevSpendRate == 0 && effNewSpend > 1e-9) ||
+				(newHasSpendRate && effNewSpend == 0 && prevSpendRate > 1e-9) ||
+				(validRate(prevCost) && validRate(r.Cost) && math.Abs(prevSpendRate/prevCost-effNewSpend/r.Cost) > 1e-6)
+			if fractionChanged || newEffReplicas != oldEffReplicas || !prevPartial || effNewSpend < prevSpendRate-1e-9 {
+				closeRunningSegment()
+			}
+			r.HasSpendRate = newHasSpendRate
+			r.SpendRate = newSpendRate
+			changed = true
 		}
 	}
 	if math.Abs(r.Cost-prevCost) > 1e-9 || r.PartialCost != prevPartial {
@@ -3008,7 +3145,11 @@ func (f *Fleet) noteWithOptions(ctx context.Context, l *ledger, rentals []Rental
 			if f.rentalsSyncedAt == nil {
 				f.rentalsSyncedAt = map[string]time.Time{}
 			}
-			f.rentalsSyncedAt[mName] = now
+			ts := now
+			if f.rentalsFetchedAt != nil && !f.rentalsFetchedAt[mName].IsZero() {
+				ts = f.rentalsFetchedAt[mName]
+			}
+			f.rentalsSyncedAt[mName] = ts
 		}
 	}
 	if syncExaminers {
@@ -3019,16 +3160,53 @@ func (f *Fleet) noteWithOptions(ctx context.Context, l *ledger, rentals []Rental
 			}
 			return rentals, errors.Join(journalErr, err)
 		}
+		if answered["vast"] && f.rentalsFetchedAt != nil && !f.rentalsFetchedAt["vast"].IsZero() {
+			f.vastRentalsSyncedAt = f.rentalsFetchedAt["vast"]
+		}
 	}
 	if syncBilling {
-		f.syncDatedCharges(ctx, l, answered, now)
+		f.syncDatedCharges(ctx, l, answered, f.now())
 	} else if syncExaminers {
-		f.syncDatedCharges(ctx, l, nil, now)
+		f.syncDatedCharges(ctx, l, nil, f.now())
 	}
 	if werr := f.writeLedger(l); werr != nil {
 		return rentals, errors.Join(journalErr, werr)
 	}
 	return rentals, journalErr
+}
+
+func (f *Fleet) preserveOtherPendingCandidateTransfers(l *ledger, pr *pendingRent, adoptedID string, now time.Time) bool {
+	if l == nil || pr == nil || len(pr.CandidateIDs) == 0 {
+		return false
+	}
+	mut := false
+	for _, cid := range pr.CandidateIDs {
+		if cid == "" || cid == adoptedID {
+			continue
+		}
+		ck := ledgerKey(pr.Market, cid)
+		days := f.mergedDatedFor(l, pr.Market, cid)
+		if len(days) == 0 && l.RetiredTransfers[ck] == nil {
+			continue
+		}
+		var ts transferState
+		if cur := l.RetiredTransfers[ck]; cur != nil {
+			ts = cur.clone()
+		}
+		if len(days) > 0 {
+			ts.mergeDatedCharges(days, pr.Created, now)
+		}
+		if l.RetiredTransfers == nil {
+			l.RetiredTransfers = map[string]*transferState{}
+		}
+		l.RetiredTransfers[ck] = &ts
+		mut = true
+	}
+	return mut
+}
+
+func saladInitialHasSpendRate(p *Rental) bool {
+	return p != nil && p.Market == "salad" && p.HasBillablePrice && (p.BillableReplicas == 0 || validRate(p.BillablePrice))
 }
 
 // terminalMayBelongToPending reports whether a newly discovered already-destroyed/ended contract
@@ -3177,7 +3355,8 @@ func (f *Fleet) reconcileWorkerRentals(ctx context.Context, l *ledger, rentals [
 				}
 				rec := &podRecord{
 					ID: p.ID, Market: p.Market, Handle: pr.Handle, GPU: gpu, Cloud: pr.Cloud, PendingID: pr.ID,
-					Cost: pr.Cost, DiskCost: pr.DiskCost, TransferCost: pr.TransferCost,
+					Cost: pr.Cost, SpendRate: p.BillablePrice, HasSpendRate: saladInitialHasSpendRate(p),
+					DiskCost: pr.DiskCost, TransferCost: pr.TransferCost,
 					FixedCost: pr.FixedCost, FixedCostEstimated: pr.FixedCostEstimated,
 					PartialCost: !validRate(pr.Cost), Start: start, Alive: now, Tracked: true, Gone: true,
 					Why:    "its market already has it " + statusWord,
@@ -3191,6 +3370,7 @@ func (f *Fleet) reconcileWorkerRentals(ctx context.Context, l *ledger, rentals [
 					if ps := l.PendingSpends[key]; ps != nil {
 						spentSum.addRecord(*ps)
 					}
+					f.preserveOtherPendingCandidateTransfers(l, pr, p.ID, now)
 					changed = true
 					if firstErr == nil {
 						firstErr = rerr
@@ -3198,6 +3378,7 @@ func (f *Fleet) reconcileWorkerRentals(ctx context.Context, l *ledger, rentals [
 					continue
 				}
 				spentSum.addRecord(*rec)
+				f.preserveOtherPendingCandidateTransfers(l, pr, p.ID, now)
 				delete(l.Pending, id)
 				changed = true
 				f.event(p, pr.Handle, "gone", rec.Why)
@@ -3217,7 +3398,8 @@ func (f *Fleet) reconcileWorkerRentals(ctx context.Context, l *ledger, rentals [
 			}
 			rec := &podRecord{
 				ID: p.ID, Market: p.Market, Handle: pr.Handle, GPU: gpu, Cloud: pr.Cloud, PendingID: pr.ID,
-				Cost: pr.Cost, DiskCost: pr.DiskCost, TransferCost: pr.TransferCost,
+				Cost: pr.Cost, SpendRate: p.BillablePrice, HasSpendRate: saladInitialHasSpendRate(p),
+				DiskCost: pr.DiskCost, TransferCost: pr.TransferCost,
 				FixedCost: pr.FixedCost, FixedCostEstimated: pr.FixedCostEstimated,
 				PartialCost: !validRate(pr.Cost),
 				Start:       start, Alive: alive, StoppedAt: stoppedAt, StoppedSeen: stoppedSeen, Tracked: true, Stopped: p.State == "stopped", Offline: p.State == "stopped" && p.Offline,
@@ -3226,6 +3408,7 @@ func (f *Fleet) reconcileWorkerRentals(ctx context.Context, l *ledger, rentals [
 			}
 			reconcileRentalRateAt(rec, p, now)
 			l.Pods[key] = rec
+			f.preserveOtherPendingCandidateTransfers(l, pr, p.ID, now)
 			delete(l.Pending, id)
 			changed = true
 			f.event(p, pr.Handle, "rented", "adopted after uncertain create")
@@ -3238,7 +3421,31 @@ func (f *Fleet) reconcileWorkerRentals(ctx context.Context, l *ledger, rentals [
 			unresolvedPending = append(unresolvedPending, pr)
 			for _, cand := range matchesByID[id] {
 				if cand != nil {
-					pendingClaimKeys[ledgerKey(cand.Market, cand.ID)] = true
+					ck := ledgerKey(cand.Market, cand.ID)
+					pendingClaimKeys[ck] = true
+					if addPendingCandidate(pr, cand.ID) {
+						changed = true
+					}
+					if cand.State == "gone" || cand.State == "ended" {
+						tr := rentalTransferReading(cand)
+						if tr.Observed || tr.DownUnpriced || tr.UpUnpriced || tr.TotalUnpriced {
+							var ts transferState
+							if cur := l.RetiredTransfers[ck]; cur != nil {
+								ts = cur.clone()
+							}
+							start := cand.Created
+							if start.IsZero() {
+								start = pr.Created
+							}
+							if ts.mergeReading(tr, pr.FixedCostEstimated, cand.State, start, now) {
+								if l.RetiredTransfers == nil {
+									l.RetiredTransfers = map[string]*transferState{}
+								}
+								l.RetiredTransfers[ck] = &ts
+								changed = true
+							}
+						}
+					}
 				}
 			}
 		}
@@ -3278,7 +3485,8 @@ func (f *Fleet) reconcileWorkerRentals(ctx context.Context, l *ledger, rentals [
 	for i := range rentals {
 		p := &rentals[i]
 		h := owner(l, p)
-		if !knownHandles[h] {
+		alreadyRetired := spentSum.hasContract(p.Market, p.ID)
+		if !knownHandles[h] && !alreadyRetired {
 			continue
 		}
 		if p.State == "gone" || p.State == "ended" {
@@ -3297,10 +3505,84 @@ func (f *Fleet) reconcileWorkerRentals(ctx context.Context, l *ledger, rentals [
 				}
 				p = best
 			}
-			if terminalMayBelongToPending(p, h, unresolvedPending, pendingClaimKeys) {
+			if !alreadyRetired && terminalMayBelongToPending(p, h, unresolvedPending, pendingClaimKeys) {
+				// Keep the pending reservation unresolved, while recording this managed candidate ID
+				// (and any direct provider transfer evidence) so dated billing and daily spend account
+				// for it rather than hiding invoices behind an ambiguous pending reservation.
+				for _, pr := range unresolvedPending {
+					if terminalMayBelongToPending(p, h, []*pendingRent{pr}, nil) {
+						if addPendingCandidate(pr, p.ID) {
+							changed = true
+						}
+					}
+				}
+				tr := rentalTransferReading(p)
+				if tr.Observed || tr.DownUnpriced || tr.UpUnpriced || tr.TotalUnpriced {
+					var ts transferState
+					if cur := l.RetiredTransfers[key]; cur != nil {
+						ts = cur.clone()
+					}
+					start := p.Created
+					if start.IsZero() {
+						start = now
+					}
+					if ts.mergeReading(tr, p.FixedCostEstimated, p.State, start, now) {
+						if l.RetiredTransfers == nil {
+							l.RetiredTransfers = map[string]*transferState{}
+						}
+						l.RetiredTransfers[key] = &ts
+						changed = true
+					}
+				}
 				continue
 			}
-			if l.Pods[key] != nil || spentSum.hasContract(p.Market, p.ID) {
+			if l.Pods[key] != nil {
+				continue
+			}
+			if alreadyRetired {
+				// Contract is already retired (in spent.jsonl or staged in l.PendingSpends): preserve
+				// its original End time and single terminal row while folding any newly reported
+				// transfer evidence (e.g. a delayed transfer_cost increase on Vast) into spend.
+				// Mirror updates into l.RetiredTransfers even when staged in l.PendingSpends so a
+				// stale duplicate alongside read-only spent.jsonl never hides late transfer spend.
+				tr := rentalTransferReading(p)
+				hasTransferEvidence := tr.Observed || tr.DownUnpriced || tr.UpUnpriced || tr.TotalUnpriced
+				if ps := l.PendingSpends[key]; ps != nil {
+					psChanged := false
+					if nonNegFinite(p.FixedCost) && p.FixedCost > ps.FixedCost+1e-9 {
+						ps.FixedCost = p.FixedCost
+						ps.FixedCostEstimated = p.FixedCostEstimated
+						psChanged = true
+					}
+					if hasTransferEvidence {
+						ts := ps.transferState().clone()
+						if ts.mergeReading(tr, ps.FixedCostEstimated, p.State, ps.Start, now) {
+							ps.setTransferState(ts)
+							psChanged = true
+						}
+					}
+					if psChanged {
+						spentSum.byContract[key] = *ps
+						changed = true
+					}
+				}
+				if hasTransferEvidence {
+					if rec, ok := spentSum.byContract[key]; ok {
+						var ts transferState
+						if cur := l.RetiredTransfers[key]; cur != nil {
+							ts = cur.clone()
+						} else {
+							ts = rec.transferState().clone()
+						}
+						if ts.mergeReading(tr, rec.FixedCostEstimated, p.State, rec.Start, now) {
+							if l.RetiredTransfers == nil {
+								l.RetiredTransfers = map[string]*transferState{}
+							}
+							l.RetiredTransfers[key] = &ts
+							changed = true
+						}
+					}
+				}
 				continue
 			}
 			cost := 0.0
@@ -3317,7 +3599,8 @@ func (f *Fleet) reconcileWorkerRentals(ctx context.Context, l *ledger, rentals [
 			}
 			rec := &podRecord{
 				ID: p.ID, Market: p.Market, Handle: h, Host: p.Host, GPU: p.Card,
-				Cost: cost, DiskCost: max(0, p.DiskCost), DiskCostUnknown: p.DiskCostUnknown,
+				Cost: cost, SpendRate: p.BillablePrice, HasSpendRate: saladInitialHasSpendRate(p),
+				DiskCost: max(0, p.DiskCost), DiskCostUnknown: p.DiskCostUnknown,
 				FixedCost: max(0, p.FixedCost), FixedCostEstimated: p.FixedCostEstimated,
 				PartialCost: p.PartialRate || !validRate(cost),
 				Start:       start, Alive: now, Tracked: true, Gone: true,
@@ -3341,7 +3624,7 @@ func (f *Fleet) reconcileWorkerRentals(ctx context.Context, l *ledger, rentals [
 			f.event(p, h, "gone", rec.Why)
 			continue
 		}
-		if !p.live() && p.State != "stopped" {
+		if !knownHandles[h] || (!p.live() && p.State != "stopped") {
 			continue
 		}
 		key := ledgerKey(p.Market, p.ID)
@@ -3369,7 +3652,8 @@ func (f *Fleet) reconcileWorkerRentals(ctx context.Context, l *ledger, rentals [
 				replicas = p.Replicas
 			}
 			r = &podRecord{ID: p.ID, Market: p.Market, Handle: h, Host: p.Host, GPU: p.Card, Replicas: replicas,
-				Cost: cost, DiskCost: max(0, p.DiskCost), DiskCostUnknown: p.DiskCostUnknown,
+				Cost: cost, SpendRate: p.BillablePrice, HasSpendRate: saladInitialHasSpendRate(p),
+				DiskCost: max(0, p.DiskCost), DiskCostUnknown: p.DiskCostUnknown,
 				FixedCost: max(0, p.FixedCost), FixedCostEstimated: p.FixedCostEstimated,
 				PartialCost: p.PartialRate || p.State == "stopped",
 				Start:       start, Alive: alive, StoppedAt: stoppedAt, StoppedSeen: stoppedSeen, Tracked: true, Stopped: p.State == "stopped", Offline: p.State == "stopped" && p.Offline}
@@ -4502,6 +4786,24 @@ func (f *Fleet) syncDatedCharges(ctx context.Context, l *ledger, answered map[st
 			addOwned(r.market(), r.ID)
 		}
 	}
+	for _, pr := range l.Pending {
+		if pr == nil || pr.Market == "" {
+			continue
+		}
+		for _, cid := range pr.CandidateIDs {
+			addOwned(pr.Market, cid)
+		}
+	}
+	for ck, rts := range l.RetiredTransfers {
+		if rts == nil {
+			continue
+		}
+		mkt, cid, ok := strings.Cut(ck, ":")
+		if !ok {
+			mkt, cid = "runpod", ck
+		}
+		addOwned(mkt, cid)
+	}
 	if spentSum != nil {
 		for _, r := range spentSum.records {
 			if r.ID != "" {
@@ -4742,6 +5044,12 @@ func (f *Fleet) syncDatedCharges(ctx context.Context, l *ledger, answered map[st
 				considerFrom(r.Start)
 			}
 		}
+		for _, pr := range l.Pending {
+			if pr == nil || pr.Market != m.Name() || len(pr.CandidateIDs) == 0 {
+				continue
+			}
+			considerFrom(pr.Created)
+		}
 		if spentSum != nil {
 			for _, r := range spentSum.records {
 				if r.market() != m.Name() || r.ID == "" || r.Start.IsZero() {
@@ -4782,14 +5090,15 @@ func (f *Fleet) syncDatedCharges(ctx context.Context, l *ledger, answered map[st
 		if from.Before(minLookback) {
 			from = minLookback
 		}
-		todayKey := todayStart.Format("2006-01-02")
+		reqStart := f.now()
+		todayKey := startOfDay(reqStart).Format("2006-01-02")
 		if tcDetailed, ok := m.(transferChargesDetailedLookup); ok {
 			if f.chargesSupported[m.Name()] {
 				if cs, ok := m.(interface{ MarkChargesSupported() }); ok {
 					cs.MarkChargesSupported()
 				}
 			}
-			res, err := tcDetailed.TransferChargesDetailed(ctx, from, now)
+			res, err := tcDetailed.TransferChargesDetailed(ctx, from, reqStart)
 			for cid, days := range res.ByContract {
 				recordOwnedDated(m.Name(), cid, days)
 			}
@@ -4801,7 +5110,7 @@ func (f *Fleet) syncDatedCharges(ctx context.Context, l *ledger, answered map[st
 				if f.chargesSyncedAt == nil {
 					f.chargesSyncedAt = map[string]time.Time{}
 				}
-				f.chargesSyncedAt[m.Name()] = now
+				f.chargesSyncedAt[m.Name()] = reqStart
 				if f.chargesSyncedContracts == nil {
 					f.chargesSyncedContracts = map[string]map[string]bool{}
 				}
@@ -4825,7 +5134,7 @@ func (f *Fleet) syncDatedCharges(ctx context.Context, l *ledger, answered map[st
 				f.chargesErr[m.Name()] = todayErr
 			}
 		} else {
-			byContract, err := tcLookup.TransferCharges(ctx, from, now)
+			byContract, err := tcLookup.TransferCharges(ctx, from, reqStart)
 			for cid, days := range byContract {
 				recordOwnedDated(m.Name(), cid, days)
 			}
@@ -4834,7 +5143,7 @@ func (f *Fleet) syncDatedCharges(ctx context.Context, l *ledger, answered map[st
 				if f.chargesSyncedAt == nil {
 					f.chargesSyncedAt = map[string]time.Time{}
 				}
-				f.chargesSyncedAt[m.Name()] = now
+				f.chargesSyncedAt[m.Name()] = reqStart
 				if f.chargesSyncedContracts == nil {
 					f.chargesSyncedContracts = map[string]map[string]bool{}
 				}
@@ -4927,20 +5236,12 @@ func (f *Fleet) mergedDatedFor(l *ledger, market, id string) map[string]dayTrans
 // markets from owned contracts BEFORE checking configured clients so removing a provider
 // credential (e.g. VAST_API_KEY while a Vast examiner or worker is owned) or failing today's
 // billing read defers paid creates across all markets rather than bypassing --daily-budget.
-func (f *Fleet) refreshStaleDatedCharges(ctx context.Context, l *ledger, _ map[string]bool, now time.Time) error {
+func (f *Fleet) refreshStaleDatedCharges(ctx context.Context, l *ledger, _ map[string]bool, _ time.Time) error {
 	if l == nil {
 		return nil
 	}
 	spentSum, _ := f.readSpentSummary()
 	exSt, _ := f.examinerStateForBudget()
-	// Re-check provider rental inventory whenever the last listing is stale (>= billingStaleAfter or
-	// crossed UTC midnight) or an examiner PendingRent reservation has no resolved contract ID yet,
-	// so newly visible owned examiners and newly visible/resumed workers are discovered BEFORE dated
-	// billing sync and final purchase gates.
-	labelsChanged := false
-	var inventoryErr error
-	refreshedAnswered := map[string]bool{}
-	var refreshedRentals []Rental
 	hasPendingOn := func(mName string) bool {
 		for _, pr := range l.Pending {
 			if pr != nil && pr.Market == mName && (spentSum == nil || !spentSum.byPendingID[pr.ID]) {
@@ -4948,42 +5249,6 @@ func (f *Fleet) refreshStaleDatedCharges(ctx context.Context, l *ledger, _ map[s
 			}
 		}
 		return false
-	}
-	pendingUnresolved := exSt != nil && exSt.PendingRent && exSt.InstanceID == "" && exSt.ReservedLabel != "" && f.resolveExaminerLabelFor(l, exSt.ReservedLabel) == ""
-	vastSynced := f.vastRentalsSyncedAt
-	if vastSynced.IsZero() {
-		vastSynced = f.rentalsSyncedAt["vast"]
-	}
-	vastStale := vastSynced.IsZero() || now.Sub(vastSynced) >= billingStaleAfter || !startOfDay(now).Equal(startOfDay(vastSynced))
-	if vm := f.market("vast"); vm != nil && (vastStale || pendingUnresolved || hasPendingOn("vast")) {
-		if rs, err := vm.Rentals(ctx); err == nil {
-			for i := range rs {
-				if rs[i].Market == "" {
-					rs[i].Market = "vast"
-				}
-			}
-			refreshedAnswered["vast"] = true
-			refreshedRentals = append(refreshedRentals, rs...)
-			ch, rerr := f.recordListedExaminers(ctx, l, rs, map[string]bool{"vast": true}, now)
-			if rerr != nil {
-				return rerr
-			}
-			if ch {
-				labelsChanged = true
-			}
-		} else {
-			f.vastRentalsAnswered = false
-			if _, rerr := f.recordListedExaminers(ctx, l, nil, map[string]bool{"vast": false}, now); rerr != nil {
-				return rerr
-			}
-			ownerID, ownerErr := f.examinerOwnerIDErr()
-			if ownerErr != nil {
-				return ownerErr
-			}
-			if pendingUnresolved || hasPendingOn("vast") || f.hasOwnedBillingContract(l, spentSum, exSt, "vast", now) || ownerID != "" || f.examiner != nil || f.o.Examiner.Addr != "" || f.armed("vast") || f.o.Market == "vast" {
-				inventoryErr = &billingCoverageError{Market: "vast", Inventory: true, Err: err}
-			}
-		}
 	}
 	hasRecordedOn := func(mName string) bool {
 		for _, r := range l.Pods {
@@ -4993,186 +5258,308 @@ func (f *Fleet) refreshStaleDatedCharges(ctx context.Context, l *ledger, _ map[s
 		}
 		return hasPendingOn(mName)
 	}
-	for _, m := range f.markets {
-		if m.Name() == "vast" {
-			continue
-		}
-		synced := f.rentalsSyncedAt[m.Name()]
-		if !synced.IsZero() && now.Sub(synced) < billingStaleAfter && startOfDay(now).Equal(startOfDay(synced)) && !hasPendingOn(m.Name()) {
-			continue
-		}
-		if rs, err := m.Rentals(ctx); err == nil {
-			for i := range rs {
-				if rs[i].Market == "" {
-					rs[i].Market = m.Name()
-				}
+	syncedFor := func(mName string) time.Time {
+		if mName == "vast" {
+			if !f.vastRentalsSyncedAt.IsZero() {
+				return f.vastRentalsSyncedAt
 			}
-			refreshedAnswered[m.Name()] = true
-			refreshedRentals = append(refreshedRentals, rs...)
-		} else if inventoryErr == nil && (hasRecordedOn(m.Name()) || f.armed(m.Name()) || f.o.Market == m.Name()) {
-			inventoryErr = &billingCoverageError{Market: m.Name(), Inventory: true, Err: err}
 		}
+		return f.rentalsSyncedAt[mName]
 	}
-	if len(refreshedAnswered) > 0 {
-		reconciledRentals, workersChanged, rerr := f.reconcileWorkerRentals(ctx, l, refreshedRentals, refreshedAnswered, now)
-		if rerr != nil {
-			if refreshedAnswered["vast"] {
-				f.vastRentalsSyncedAt = time.Time{}
-			}
-			if labelsChanged || workersChanged {
-				f.markLedgerDirty()
-				if !f.o.DryRun {
-					_ = f.writeLedger(l)
+	isExpired := func(ts, at time.Time) bool {
+		return ts.IsZero() || at.Sub(ts) >= billingStaleAfter || !startOfDay(at).Equal(startOfDay(ts))
+	}
+
+	// Re-check provider rental inventory and dated billing in a bounded convergence loop so that
+	// if any slow provider I/O (e.g. a 45s post-template inventory read or midnight-crossing call)
+	// ages out another market's inventory or billing snapshot, all global admission inputs are
+	// refreshed or the purchase defers cleanly before any paid request is issued.
+	const maxRefreshPasses = 2
+	skippedUnrequiredErr := map[string]bool{}
+	var inventoryErr error
+	for pass := 0; pass < maxRefreshPasses; pass++ {
+		passNow := f.now()
+		labelsChanged := false
+		refreshedAnswered := map[string]bool{}
+		reqStarts := map[string]time.Time{}
+		var refreshedRentals []Rental
+
+		pendingUnresolved := exSt != nil && exSt.PendingRent && exSt.InstanceID == "" && exSt.ReservedLabel != "" && f.resolveExaminerLabelFor(l, exSt.ReservedLabel) == ""
+		vastStale := isExpired(syncedFor("vast"), passNow)
+		if vm := f.market("vast"); vm != nil && (vastStale || pendingUnresolved || hasPendingOn("vast")) {
+			reqStart := f.now()
+			if rs, err := vm.Rentals(ctx); err == nil {
+				for i := range rs {
+					if rs[i].Market == "" {
+						rs[i].Market = "vast"
+					}
+				}
+				refreshedAnswered["vast"] = true
+				reqStarts["vast"] = reqStart
+				refreshedRentals = append(refreshedRentals, rs...)
+				ch, rerr := f.recordListedExaminers(ctx, l, rs, map[string]bool{"vast": true}, f.now())
+				if rerr != nil {
+					return rerr
+				}
+				f.vastRentalsSyncedAt = reqStart
+				if ch {
+					labelsChanged = true
+				}
+			} else {
+				f.vastRentalsAnswered = false
+				if _, rerr := f.recordListedExaminers(ctx, l, nil, map[string]bool{"vast": false}, f.now()); rerr != nil {
+					return rerr
+				}
+				ownerID, ownerErr := f.examinerOwnerIDErr()
+				if ownerErr != nil {
+					return ownerErr
+				}
+				if pendingUnresolved || hasPendingOn("vast") || f.hasOwnedBillingContract(l, spentSum, exSt, "vast", f.now()) || ownerID != "" || f.examiner != nil || f.o.Examiner.Addr != "" || f.armed("vast") || f.o.Market == "vast" {
+					inventoryErr = &billingCoverageError{Market: "vast", Inventory: true, Err: err}
+				} else {
+					skippedUnrequiredErr["vast"] = true
 				}
 			}
-			return rerr
 		}
-		if workersChanged {
-			labelsChanged = true
-		}
-		if f.rentalsSyncedAt == nil {
-			f.rentalsSyncedAt = map[string]time.Time{}
-		}
-		for mName := range refreshedAnswered {
-			f.rentalsSyncedAt[mName] = now
-		}
-		// Always re-read spent.jsonl after refreshing inventory so newly retired destroyed
-		// examiners (from recordListedExaminers) AND newly retired pending/gone workers (from
-		// reconcileWorkerRentals) are immediately visible to curOwnedByMarket and billing gates.
-		if ssum, serr := f.readSpentSummary(); serr == nil {
-			spentSum = ssum
-		}
-		if f.lastMarketRentals == nil {
-			f.lastMarketRentals = map[string][]Rental{}
-		}
-		for mName := range refreshedAnswered {
-			f.lastMarketRentals[mName] = []Rental{}
-		}
-		for _, r := range reconciledRentals {
-			if r.Market != "" && refreshedAnswered[r.Market] {
-				f.lastMarketRentals[r.Market] = append(f.lastMarketRentals[r.Market], r)
+		for _, m := range f.markets {
+			if m.Name() == "vast" {
+				continue
+			}
+			mNow := f.now()
+			if !isExpired(f.rentalsSyncedAt[m.Name()], mNow) && !hasPendingOn(m.Name()) {
+				continue
+			}
+			reqStart := f.now()
+			if rs, err := m.Rentals(ctx); err == nil {
+				for i := range rs {
+					if rs[i].Market == "" {
+						rs[i].Market = m.Name()
+					}
+				}
+				refreshedAnswered[m.Name()] = true
+				reqStarts[m.Name()] = reqStart
+				refreshedRentals = append(refreshedRentals, rs...)
+			} else if inventoryErr == nil && (hasRecordedOn(m.Name()) || f.armed(m.Name()) || f.o.Market == m.Name()) {
+				inventoryErr = &billingCoverageError{Market: m.Name(), Inventory: true, Err: err}
+			} else if !(hasRecordedOn(m.Name()) || f.armed(m.Name()) || f.o.Market == m.Name()) {
+				skippedUnrequiredErr[m.Name()] = true
 			}
 		}
-	} else if len(l.PendingSpends) > 0 && !f.o.DryRun {
-		flushed, ferr := f.flushPendingSpends(l)
-		if flushed {
-			labelsChanged = true
+		if len(refreshedAnswered) > 0 {
+			recNow := f.now()
+			reconciledRentals, workersChanged, rerr := f.reconcileWorkerRentals(ctx, l, refreshedRentals, refreshedAnswered, recNow)
+			if rerr != nil {
+				if refreshedAnswered["vast"] {
+					f.vastRentalsSyncedAt = time.Time{}
+				}
+				if labelsChanged || workersChanged {
+					f.markLedgerDirty()
+					if !f.o.DryRun {
+						_ = f.writeLedger(l)
+					}
+				}
+				return rerr
+			}
+			if workersChanged {
+				labelsChanged = true
+			}
+			if f.rentalsSyncedAt == nil {
+				f.rentalsSyncedAt = map[string]time.Time{}
+			}
+			for mName := range refreshedAnswered {
+				ts := reqStarts[mName]
+				if ts.IsZero() {
+					ts = recNow
+				}
+				f.rentalsSyncedAt[mName] = ts
+			}
+			// Always re-read spent.jsonl after refreshing inventory so newly retired destroyed
+			// examiners (from recordListedExaminers) AND newly retired pending/gone workers (from
+			// reconcileWorkerRentals) are immediately visible to curOwnedByMarket and billing gates.
 			if ssum, serr := f.readSpentSummary(); serr == nil {
 				spentSum = ssum
 			}
-		}
-		if ferr != nil {
-			if labelsChanged {
-				f.markLedgerDirty()
-				_ = f.writeLedger(l)
+			if f.lastMarketRentals == nil {
+				f.lastMarketRentals = map[string][]Rental{}
 			}
-			return ferr
+			for mName := range refreshedAnswered {
+				f.lastMarketRentals[mName] = []Rental{}
+			}
+			for _, r := range reconciledRentals {
+				if r.Market != "" && refreshedAnswered[r.Market] {
+					f.lastMarketRentals[r.Market] = append(f.lastMarketRentals[r.Market], r)
+				}
+			}
+		} else if len(l.PendingSpends) > 0 && !f.o.DryRun {
+			flushed, ferr := f.flushPendingSpends(l)
+			if flushed {
+				labelsChanged = true
+				if ssum, serr := f.readSpentSummary(); serr == nil {
+					spentSum = ssum
+				}
+			}
+			if ferr != nil {
+				if labelsChanged {
+					f.markLedgerDirty()
+					_ = f.writeLedger(l)
+				}
+				return ferr
+			}
 		}
-	}
-	recentCutoff := startOfDay(now).AddDate(0, 0, -1)
-	curOwnedByMarket := map[string]map[string]bool{}
-	addCurOwned := func(market, id string) {
-		if market == "" || id == "" {
-			return
+		billNow := f.now()
+		recentCutoff := startOfDay(billNow).AddDate(0, 0, -1)
+		curOwnedByMarket := map[string]map[string]bool{}
+		addCurOwned := func(market, id string) {
+			if market == "" || id == "" {
+				return
+			}
+			if curOwnedByMarket[market] == nil {
+				curOwnedByMarket[market] = map[string]bool{}
+			}
+			curOwnedByMarket[market][id] = true
 		}
-		if curOwnedByMarket[market] == nil {
-			curOwnedByMarket[market] = map[string]bool{}
+		for _, r := range l.Pods {
+			if r != nil && r.ID != "" {
+				addCurOwned(r.market(), r.ID)
+			}
 		}
-		curOwnedByMarket[market][id] = true
-	}
-	for _, r := range l.Pods {
-		if r != nil && r.ID != "" {
-			addCurOwned(r.market(), r.ID)
-		}
-	}
-	for _, r := range l.PendingSpends {
-		if r == nil || r.ID == "" {
-			continue
-		}
-		if r.End.IsZero() || !r.End.Before(recentCutoff) || (!r.Start.IsZero() && !r.Start.Before(recentCutoff)) {
-			addCurOwned(r.market(), r.ID)
-		}
-	}
-	if spentSum != nil {
-		for _, r := range spentSum.records {
-			if r.ID == "" {
+		for _, r := range l.PendingSpends {
+			if r == nil || r.ID == "" {
 				continue
 			}
 			if r.End.IsZero() || !r.End.Before(recentCutoff) || (!r.Start.IsZero() && !r.Start.Before(recentCutoff)) {
 				addCurOwned(r.market(), r.ID)
 			}
 		}
-	}
-	if exSt != nil {
-		if activeExID := f.resolveExaminerIDFor(l, exSt); activeExID != "" {
-			addCurOwned("vast", activeExID)
-		}
-		for _, u := range exSt.Unresolved {
-			if u.ID != "" {
-				addCurOwned("vast", u.ID)
+		for _, pr := range l.Pending {
+			if pr == nil || pr.Market == "" {
+				continue
+			}
+			for _, cid := range pr.CandidateIDs {
+				addCurOwned(pr.Market, cid)
 			}
 		}
-		for _, p := range exSt.PendingSpends {
-			if p.ID != "" {
-				addCurOwned("vast", p.ID)
+		if spentSum != nil {
+			for _, r := range spentSum.records {
+				if r.ID == "" {
+					continue
+				}
+				if r.End.IsZero() || !r.End.Before(recentCutoff) || (!r.Start.IsZero() && !r.Start.Before(recentCutoff)) {
+					addCurOwned(r.market(), r.ID)
+				}
 			}
 		}
-	}
-	for id := range f.listedExaminers {
-		addCurOwned("vast", id)
-	}
-	for id, ex := range l.Examiners {
-		if id != "" && ex != nil {
+		if exSt != nil {
+			if activeExID := f.resolveExaminerIDFor(l, exSt); activeExID != "" {
+				addCurOwned("vast", activeExID)
+			}
+			for _, u := range exSt.Unresolved {
+				if u.ID != "" {
+					addCurOwned("vast", u.ID)
+				}
+			}
+			for _, p := range exSt.PendingSpends {
+				if p.ID != "" {
+					addCurOwned("vast", p.ID)
+				}
+			}
+		}
+		for id := range f.listedExaminers {
 			addCurOwned("vast", id)
 		}
-	}
-	hasUnsyncedContract := func(market string) bool {
-		cur := curOwnedByMarket[market]
-		if len(cur) == 0 {
-			return false
-		}
-		syncedSet := f.chargesSyncedContracts[market]
-		for cid := range cur {
-			if !syncedSet[cid] {
-				return true
+		for id, ex := range l.Examiners {
+			if id != "" && ex != nil {
+				addCurOwned("vast", id)
 			}
 		}
-		return false
-	}
-	stale := map[string]bool{}
-	for _, m := range f.markets {
-		if _, ok := m.(transferChargesLookup); !ok {
-			continue
+		hasUnsyncedContract := func(market string) bool {
+			cur := curOwnedByMarket[market]
+			if len(cur) == 0 {
+				return false
+			}
+			syncedSet := f.chargesSyncedContracts[market]
+			for cid := range cur {
+				if !syncedSet[cid] {
+					return true
+				}
+			}
+			return false
 		}
-		synced := f.chargesSyncedAt[m.Name()]
-		if hasUnsyncedContract(m.Name()) {
-			// A new owned contract (e.g. a materialized PendingRent examiner or a worker/examiner
-			// created within the 30s TTL) has not been reconciled against provider billing yet:
-			// invalidate cached coverage so a billing outage fails closed rather than bypassing budget.
-			delete(f.chargesSyncedAt, m.Name())
-			stale[m.Name()] = true
-		} else if synced.IsZero() || now.Sub(synced) >= billingStaleAfter || !startOfDay(now).Equal(startOfDay(synced)) {
-			stale[m.Name()] = true
+		stale := map[string]bool{}
+		for _, m := range f.markets {
+			if _, ok := m.(transferChargesLookup); !ok {
+				continue
+			}
+			synced := f.chargesSyncedAt[m.Name()]
+			if hasUnsyncedContract(m.Name()) {
+				// A new owned contract (e.g. a materialized PendingRent examiner or a worker/examiner
+				// created within the 30s TTL) has not been reconciled against provider billing yet:
+				// invalidate cached coverage so a billing outage fails closed rather than bypassing budget.
+				delete(f.chargesSyncedAt, m.Name())
+				stale[m.Name()] = true
+			} else if isExpired(synced, billNow) {
+				stale[m.Name()] = true
+			}
 		}
-	}
-	ledgerDirty := labelsChanged || f.isLedgerDirty()
-	if len(stale) > 0 {
-		if f.syncDatedCharges(ctx, l, stale, now) {
-			ledgerDirty = true
+		ledgerDirty := labelsChanged || f.isLedgerDirty()
+		if len(stale) > 0 {
+			if f.syncDatedCharges(ctx, l, stale, billNow) {
+				ledgerDirty = true
+			}
 		}
-	}
-	if ledgerDirty && !f.o.DryRun {
-		f.markLedgerDirty()
-		if err := f.writeLedger(l); err != nil {
-			return fmt.Errorf("saving fleet ledger: %w", err)
+		if ledgerDirty && !f.o.DryRun {
+			f.markLedgerDirty()
+			if err := f.writeLedger(l); err != nil {
+				return fmt.Errorf("saving fleet ledger: %w", err)
+			}
 		}
-	}
-	if inventoryErr != nil {
-		return inventoryErr
+		if inventoryErr != nil {
+			return inventoryErr
+		}
+		// Recheck the current UTC day and age of every global admission input after provider I/O.
+		checkNow := f.now()
+		expiredInvMarket := ""
+		for _, m := range f.markets {
+			if skippedUnrequiredErr[m.Name()] {
+				continue
+			}
+			if isExpired(syncedFor(m.Name()), checkNow) {
+				expiredInvMarket = m.Name()
+				break
+			}
+		}
+		expiredBillMarket := ""
+		for _, m := range f.markets {
+			if _, ok := m.(transferChargesLookup); !ok {
+				continue
+			}
+			if hasUnsyncedContract(m.Name()) || (f.o.DailyBudget > 0 && f.hasOwnedBillingContract(l, spentSum, exSt, m.Name(), checkNow) && isExpired(f.chargesSyncedAt[m.Name()], checkNow)) {
+				expiredBillMarket = m.Name()
+				break
+			}
+		}
+		if expiredInvMarket == "" && expiredBillMarket == "" {
+			break
+		}
+		if pass == maxRefreshPasses-1 {
+			if expiredInvMarket != "" {
+				return &billingCoverageError{
+					Market:    expiredInvMarket,
+					Inventory: true,
+					Err:       fmt.Errorf("%s inventory snapshot expired during admission check", marketTitle(expiredInvMarket)),
+				}
+			}
+			berr := f.chargesErr[expiredBillMarket]
+			if berr == nil {
+				berr = fmt.Errorf("%s billing snapshot expired during admission check", marketTitle(expiredBillMarket))
+			}
+			return &billingCoverageError{Market: expiredBillMarket, Err: berr}
+		}
 	}
 	if f.o.DailyBudget <= 0 {
 		return nil
 	}
+	finalNow := f.now()
 	// Derive required billing markets from owned contracts (independent of which market clients are
 	// currently configured!) plus any configured billing-capable markets.
 	candidates := map[string]bool{"vast": true}
@@ -5194,7 +5581,7 @@ func (f *Fleet) refreshStaleDatedCharges(ctx context.Context, l *ledger, _ map[s
 				continue
 			}
 		}
-		if !f.hasOwnedBillingContract(l, spentSum, exSt, name, now) {
+		if !f.hasOwnedBillingContract(l, spentSum, exSt, name, finalNow) {
 			continue
 		}
 		m := f.market(name)
@@ -5220,8 +5607,12 @@ func (f *Fleet) refreshStaleDatedCharges(ctx context.Context, l *ledger, _ map[s
 			}
 		}
 		synced := f.chargesSyncedAt[name]
-		if synced.IsZero() || now.Sub(synced) >= billingStaleAfter || !startOfDay(now).Equal(startOfDay(synced)) {
-			return &billingCoverageError{Market: name, Err: f.chargesErr[name]}
+		if isExpired(synced, finalNow) {
+			berr := f.chargesErr[name]
+			if berr == nil {
+				berr = fmt.Errorf("%s billing snapshot expired before admission", marketTitle(name))
+			}
+			return &billingCoverageError{Market: name, Err: berr}
 		}
 	}
 	return nil
@@ -5519,6 +5910,13 @@ func (f *Fleet) flushPendingSpends(l *ledger) (bool, error) {
 			}
 		}
 		if recCopy.ID != "" {
+			ck := ledgerKey(recCopy.market(), recCopy.ID)
+			if rts := l.RetiredTransfers[ck]; rts != nil {
+				ts := recCopy.transferState().clone()
+				if ts.mergeState(*rts, recCopy.FixedCostEstimated, "gone", recCopy.Start, now) {
+					recCopy.setTransferState(ts)
+				}
+			}
 			if days := f.mergedDatedFor(l, recCopy.market(), recCopy.ID); len(days) > 0 {
 				ts := recCopy.transferState().clone()
 				if ts.mergeDatedCharges(days, recCopy.Start, now) {
@@ -5610,6 +6008,13 @@ func (f *Fleet) spentFor(l *ledger, since time.Time, unconfirmed map[string]bool
 	for _, r := range sum.records {
 		rc := r
 		if rc.ID != "" {
+			ck := ledgerKey(rc.market(), rc.ID)
+			if l != nil && l.RetiredTransfers[ck] != nil {
+				ts := rc.transferState().clone()
+				if ts.mergeState(*l.RetiredTransfers[ck], rc.FixedCostEstimated, "gone", rc.Start, now) {
+					rc.setTransferState(ts)
+				}
+			}
 			if days := f.mergedDatedFor(l, rc.market(), rc.ID); len(days) > 0 {
 				ts := rc.transferState().clone()
 				if ts.mergeDatedCharges(days, rc.Start, now) {
@@ -5637,6 +6042,13 @@ func (f *Fleet) spentFor(l *ledger, since time.Time, unconfirmed map[string]bool
 		}
 		rc := *clonePodRecord(r)
 		if rc.ID != "" {
+			ck := ledgerKey(rc.market(), rc.ID)
+			if l != nil && l.RetiredTransfers[ck] != nil {
+				ts := rc.transferState().clone()
+				if ts.mergeState(*l.RetiredTransfers[ck], rc.FixedCostEstimated, "gone", rc.Start, now) {
+					rc.setTransferState(ts)
+				}
+			}
 			if days := f.mergedDatedFor(l, rc.market(), rc.ID); len(days) > 0 {
 				ts := rc.transferState().clone()
 				if ts.mergeDatedCharges(days, rc.Start, now) {
@@ -5675,11 +6087,78 @@ func (f *Fleet) spentFor(l *ledger, since time.Time, unconfirmed map[string]bool
 		rc.End = now
 		total += rc.dollarsBetweenMode(since, now, false)
 	}
-	for _, pr := range l.Pending {
+	seenPendingCandidates := map[string]bool{}
+	pendingKeys := make([]string, 0, len(l.Pending))
+	for id := range l.Pending {
+		pendingKeys = append(pendingKeys, id)
+	}
+	sort.Strings(pendingKeys)
+	for _, id := range pendingKeys {
+		pr := l.Pending[id]
 		if pr == nil || sum.byPendingID[pr.ID] || pendingSpendsByPendingID[pr.ID] {
 			continue
 		}
 		total += pr.dollarsBetween(since, now)
+		estOffsetRem := 0.0
+		if pr.FixedCostEstimated && validRate(pr.FixedCost) && !pr.Created.IsZero() && !pr.Created.Before(since) && !pr.Created.After(now) {
+			estOffsetRem = pr.FixedCost
+		}
+		for _, cid := range pr.CandidateIDs {
+			if cid == "" {
+				continue
+			}
+			ck := ledgerKey(pr.Market, cid)
+			if seenPendingCandidates[ck] || pendingSpendsByContract[ck] || l.Pods[ck] != nil {
+				continue
+			}
+			if _, retired := sum.byContract[ck]; retired {
+				continue
+			}
+			seenPendingCandidates[ck] = true
+			var ts transferState
+			if l != nil && l.RetiredTransfers[ck] != nil {
+				ts = l.RetiredTransfers[ck].clone()
+			}
+			if days := f.mergedDatedFor(l, pr.Market, cid); len(days) > 0 {
+				ts.mergeDatedCharges(days, pr.Created, now)
+			}
+			if candDollars := ts.dollarsBetween(0, false, pr.Created, since, now, true); candDollars > 0 {
+				if estOffsetRem > 0 {
+					offset := min(estOffsetRem, candDollars)
+					candDollars -= offset
+					estOffsetRem -= offset
+				}
+				total += candDollars
+			}
+		}
+	}
+	if l != nil && len(l.RetiredTransfers) > 0 {
+		rtKeys := make([]string, 0, len(l.RetiredTransfers))
+		for ck := range l.RetiredTransfers {
+			rtKeys = append(rtKeys, ck)
+		}
+		sort.Strings(rtKeys)
+		for _, ck := range rtKeys {
+			if seenPendingCandidates[ck] || pendingSpendsByContract[ck] || l.Pods[ck] != nil {
+				continue
+			}
+			if _, retired := sum.byContract[ck]; retired {
+				continue
+			}
+			rts := l.RetiredTransfers[ck]
+			if rts == nil {
+				continue
+			}
+			ts := rts.clone()
+			mkt, cid, ok := strings.Cut(ck, ":")
+			if !ok {
+				mkt, cid = "runpod", ck
+			}
+			if days := f.mergedDatedFor(l, mkt, cid); len(days) > 0 {
+				ts.mergeDatedCharges(days, time.Time{}, now)
+			}
+			total += ts.dollarsBetween(0, false, time.Time{}, since, now, true)
+		}
 	}
 	return total, nil
 }
@@ -6029,8 +6508,10 @@ func (f *Fleet) rentals(ctx context.Context, l *ledger) ([]Rental, map[string]bo
 		}
 	}
 	answered := map[string]bool{}
+	fetchedAt := map[string]time.Time{}
 	var all []Rental
 	for _, m := range f.markets {
+		reqStart := f.now()
 		rs, err := m.Rentals(ctx)
 		if err != nil {
 			// Its machines are taken to be as the record has them, so that their keys are not
@@ -6042,8 +6523,10 @@ func (f *Fleet) rentals(ctx context.Context, l *ledger) ([]Rental, map[string]bo
 			continue
 		}
 		answered[m.Name()] = true
+		fetchedAt[m.Name()] = reqStart
 		all = append(all, rs...)
 	}
+	f.rentalsFetchedAt = fetchedAt
 	return all, answered, nil
 }
 
@@ -6058,7 +6541,8 @@ func recordedRental(r *podRecord, status string) Rental {
 	}
 	return Rental{
 		Market: r.market(), ID: r.ID, Name: r.Handle, Host: r.Host, Card: r.GPU, Replicas: r.Replicas,
-		Price: cost, DiskCost: r.DiskCost, DiskCostUnknown: r.DiskCostUnknown, TransferCost: r.TransferCost,
+		Price: cost, BillablePrice: r.SpendRate, HasBillablePrice: r.HasSpendRate,
+		DiskCost: r.DiskCost, DiskCostUnknown: r.DiskCostUnknown, TransferCost: r.TransferCost,
 		FixedCost: r.FixedCost, FixedCostEstimated: r.FixedCostEstimated,
 		ObservedTransferCost: r.ObservedTransferCost, TransferObserved: r.TransferObserved,
 		ObservedTransferDown: r.ObservedTransferDown, TransferDownObserved: r.TransferDownObserved, TransferDownUnpriced: r.TransferDownUnpriced,
@@ -6089,13 +6573,31 @@ func (f *Fleet) lookWith(ctx context.Context, syncBilling bool) (*View, error) {
 }
 
 func (f *Fleet) lookWithOptions(ctx context.Context, syncBilling, syncExaminers bool) (*View, error) {
-	work, err := f.st.work(ctx, f.op)
-	if err != nil {
-		return nil, err
-	}
-	f.onePass = !baselinesWanted(work)
-	if work.LeaseSeconds > 0 {
-		f.lease = time.Duration(work.LeaseSeconds) * time.Second
+	return f.lookWithOptionsMode(ctx, syncBilling, syncExaminers, false)
+}
+
+func (f *Fleet) lookWithOptionsMode(ctx context.Context, syncBilling, syncExaminers, allowCoordinatorFailure bool) (*View, error) {
+	var work *Work
+	if f.st == nil {
+		if !allowCoordinatorFailure {
+			return nil, errors.New("Stet coordinator client is not configured")
+		}
+		work = &Work{}
+	} else {
+		var err error
+		work, err = f.st.work(ctx, f.op)
+		if err != nil {
+			if !allowCoordinatorFailure {
+				return nil, err
+			}
+			f.say("coordinator unavailable (%v); continuing forced shutdown without job status", err)
+			work = &Work{}
+		} else {
+			f.onePass = !baselinesWanted(work)
+			if work.LeaseSeconds > 0 {
+				f.lease = time.Duration(work.LeaseSeconds) * time.Second
+			}
+		}
 	}
 	if err := f.refresh(); err != nil {
 		return &View{Work: work}, err
@@ -7444,8 +7946,8 @@ func (f *Fleet) currentSpentToday(ctx context.Context, v *View) (float64, error)
 	if v == nil || v.Ledger == nil {
 		return 0, errors.New("fleet ledger unavailable")
 	}
+	billingErr := f.refreshStaleDatedCharges(ctx, v.Ledger, v.AnsweredMarkets, f.now())
 	now := f.now()
-	billingErr := f.refreshStaleDatedCharges(ctx, v.Ledger, v.AnsweredMarkets, now)
 	f.reconcileStaleWorkerRentals(v, now)
 	if billingErr != nil {
 		var bcErr *billingCoverageError
@@ -7653,8 +8155,22 @@ func (f *Fleet) rent(ctx context.Context, v *View, k *Key, gpus []Offer, site st
 				f.vastRentalsSyncedAt = time.Time{}
 			}
 		}
+		cleanupPrepared := func() {
+			if cleaner, ok := m.(interface {
+				CleanupPreparedRent(context.Context, Launch) error
+			}); ok && l.TemplateID != "" {
+				tid := l.TemplateID
+				cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				defer cancel()
+				if cerr := cleaner.CleanupPreparedRent(cleanCtx, l); cerr != nil {
+					f.say("could not delete unused prepared template %s on %s: %v", tid, marketTitle(c.Market), cerr)
+				}
+				l.TemplateID = ""
+			}
+		}
 		today, err = f.refreshAdmission(ctx, v)
 		if err != nil {
+			cleanupPrepared()
 			var bcErr *billingCoverageError
 			if errors.As(err, &bcErr) {
 				if bcErr.Inventory {
@@ -7667,27 +8183,33 @@ func (f *Fleet) rent(ctx context.Context, v *View, k *Key, gpus []Offer, site st
 			return nil, err
 		}
 		if v.hourlyUnknown() {
+			cleanupPrepared()
 			f.say("not renting another machine: live hourly spend is incomplete (%s has no reported hourly rate yet); waiting for provider rate", v.unknownRateSummary())
 			return nil, nil
 		}
 		if f.o.MaxWorkers > 0 && v.totalLiveCount() >= f.o.MaxWorkers {
+			cleanupPrepared()
 			f.say("not renting another machine: %d rented already, and --max is %d", v.totalLiveCount(), f.o.MaxWorkers)
 			return nil, nil
 		}
 		if f.handleOccupied(v, k.Handle) {
+			cleanupPrepared()
 			return nil, errHandleOccupied
 		}
 		if v.Hourly+v.ExaminerReservedHourly+price > f.o.MaxHourly+1e-9 {
+			cleanupPrepared()
 			tried--
 			dearer++
 			continue
 		}
 		if f.o.DailyBudget > 0 {
 			if today >= f.o.DailyBudget {
+				cleanupPrepared()
 				f.say("not renting another machine: about $%.2f spent today, and the daily budget is $%.2f", today, f.o.DailyBudget)
 				return nil, nil
 			}
 			if fixed > 0 && today+fixed > f.o.DailyBudget+1e-9 {
+				cleanupPrepared()
 				tried--
 				skippedDailyTransfer++
 				continue
@@ -7762,6 +8284,7 @@ func (f *Fleet) rent(ctx context.Context, v *View, k *Key, gpus []Offer, site st
 		v.Ledger.Pending[pr.ID] = pr
 		if err := f.writeLedger(v.Ledger); err != nil {
 			delete(v.Ledger.Pending, pr.ID)
+			cleanupPrepared()
 			return nil, fmt.Errorf("persisting worker create reservation before rent: %w", err)
 		}
 		r, err := m.Rent(ctx, c, l)
@@ -7779,8 +8302,9 @@ func (f *Fleet) rent(ctx context.Context, v *View, k *Key, gpus []Offer, site st
 		}
 		f.rentSeen(try)
 		if errors.Is(err, errNoRoom) || errors.Is(err, errRentRejected) || errors.Is(err, errRentNotSent) {
-			// Definitively did NOT create a contract on the provider: safe to release the
-			// reservation and try the next offer or market.
+			// Definitively did NOT create a contract on the provider: clean up any prepared
+			// one-time template, release the reservation, and try the next offer or market.
+			cleanupPrepared()
 			delete(v.Ledger.Pending, pr.ID)
 			if werr := f.writeLedger(v.Ledger); werr != nil {
 				return nil, fmt.Errorf("clearing rejected worker create reservation: %w", werr)
@@ -7794,8 +8318,9 @@ func (f *Fleet) rent(ctx context.Context, v *View, k *Key, gpus []Offer, site st
 		}
 		if err != nil {
 			// Ambiguous / unknown create outcome (e.g. incomplete 2xx without contract ID, 5xx,
-			// timeout, or lost response): keep the durable reservation in fleet.json, charge its
-			// slot and hourly rate against this View, and NEVER fall through to another market.
+			// timeout, or lost response): preserve any prepared template, keep the durable
+			// reservation in fleet.json, charge its slot and hourly rate against this View, and
+			// NEVER fall through to another market.
 			pr.Error = firstLine(err.Error())
 			v.PendingRents = append(v.PendingRents, pr)
 			v.Hourly += pr.Cost
@@ -7818,7 +8343,8 @@ func (f *Fleet) rent(ctx context.Context, v *View, k *Key, gpus []Offer, site st
 		fixedEst := c.FixedCostEstimated || r.FixedCostEstimated
 		rentNow := f.now()
 		rec := &podRecord{ID: r.ID, Market: r.Market, Handle: k.Handle, GPU: c.Card, Cloud: cloud,
-			Cost: r.Price, DiskCost: max(c.DiskCost, r.DiskCost), TransferCost: c.TransferCost,
+			Cost: r.Price, SpendRate: r.BillablePrice, HasSpendRate: saladInitialHasSpendRate(r),
+			DiskCost: max(c.DiskCost, r.DiskCost), TransferCost: c.TransferCost,
 			FixedCost: max(fixed, r.FixedCost), FixedCostEstimated: fixedEst,
 			Start: began, Alive: rentNow, Tracked: true, PendingID: pr.ID,
 			Host: c.Host, CPU: c.CPU, Curators: l.Env["STET_WORKER_EDITS"] == "1", For: plan.what, Round: plan.round, Report: plannedReport}
@@ -7892,6 +8418,8 @@ func (f *Fleet) end(ctx context.Context, v *View, endings []Ending) error {
 
 func (f *Fleet) endWithResults(ctx context.Context, v *View, endings []Ending) (endErr, writeErr error) {
 	var retireErr error
+	var toRelease []*Worker
+	releasedHandles := map[string]bool{}
 	for _, e := range endings {
 		r := e.Rental
 		if r == nil && e.Worker != nil {
@@ -8011,18 +8539,27 @@ func (f *Fleet) endWithResults(ctx context.Context, v *View, endings []Ending) (
 				}
 				e.Worker.ExtraRentals = kept
 			}
-			// What it held is handed back only once no other contract remains on that key.
-			if e.Worker.Rental == nil {
-				f.release(ctx, []*Worker{e.Worker})
+			// What it held is handed back only once no other contract remains on that key, after
+			// all requested provider teardowns and fleet.json persistence complete.
+			if e.Worker.Rental == nil && e.Worker.Key != nil && !releasedHandles[e.Worker.Key.Handle] {
+				releasedHandles[e.Worker.Key.Handle] = true
+				toRelease = append(toRelease, e.Worker)
 			}
 		}
 	}
-	return endErr, errors.Join(retireErr, f.writeLedger(v.Ledger))
+	writeErr = errors.Join(retireErr, f.writeLedger(v.Ledger))
+	if len(toRelease) > 0 {
+		f.release(ctx, toRelease)
+	}
+	return endErr, writeErr
 }
 
 // release hands back the jobs of machines that are gone. It is said, not stopped for, when it
 // cannot be done: the job's lease runs out in the end anyway, and the next look tries again.
 func (f *Fleet) release(ctx context.Context, gone []*Worker) {
+	if f.st == nil {
+		return
+	}
 	for _, wk := range gone {
 		if f.o.DryRun {
 			f.say("would hand back what %s holds: it is not rented any more", wk.Key.Handle)
