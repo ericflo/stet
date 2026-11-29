@@ -10536,7 +10536,7 @@ func TestReview32VastRoleBasedTransferAllowanceAndObservedSpendDistinction(t *te
 					return
 				}
 				gb := downBilled.Load().(float64)
-				_, _ = w.Write([]byte(fmt.Sprintf(`{"instances":[{"id":993272,"label":"stet-rp-01","actual_status":"running","intended_status":"running","cur_state":"running","gpu_name":"RTX 4090","dph_base":0.50,"dph_total":0.50,"storage_cost":0,"inet_down_cost":0.10,"inet_down_billed":%.2f,"start_date":%d}],"next_token":null}`, gb, t0.Unix())))
+				_, _ = w.Write([]byte(fmt.Sprintf(`{"instances":[{"id":993272,"label":"stet-rp-01","actual_status":"running","intended_status":"running","cur_state":"running","gpu_name":"RTX 4090","dph_base":0.50,"dph_total":0.50,"storage_cost":0,"inet_down_cost":0.10,"inet_down_billed":%.2f,"start_date":%d}],"next_token":null}`, gb*vastBilledKiBPerGiB, t0.Unix())))
 			case r.Method == "DELETE" && r.URL.Path == "/api/v0/instances/993272/":
 				deleted.Store(true)
 				_, _ = w.Write([]byte(`{"success":true}`))
@@ -11249,8 +11249,8 @@ func TestReview33OvernightTransferDirectionalMergeAndExaminerObservedTransfer(t 
 			}
 		}
 
-		downOnly := fmt.Sprintf(`{"id":993320,"label":"stet-rp-01","actual_status":"running","intended_status":"running","cur_state":"running","gpu_name":"RTX 4090","dph_base":0.50,"dph_total":0.50,"storage_cost":0,"inet_down_cost":0.10,"inet_down_billed":10.0,"start_date":%d}`, t0.Unix())
-		upOnly := fmt.Sprintf(`{"id":993320,"label":"stet-rp-01","actual_status":"running","intended_status":"running","cur_state":"running","gpu_name":"RTX 4090","dph_base":0.50,"dph_total":0.50,"storage_cost":0,"inet_up_cost":0.10,"inet_up_billed":20.0,"start_date":%d}`, t0.Unix())
+		downOnly := fmt.Sprintf(`{"id":993320,"label":"stet-rp-01","actual_status":"running","intended_status":"running","cur_state":"running","gpu_name":"RTX 4090","dph_base":0.50,"dph_total":0.50,"storage_cost":0,"inet_down_cost":0.10,"inet_down_billed":%.0f,"start_date":%d}`, 10*vastBilledKiBPerGiB, t0.Unix())
+		upOnly := fmt.Sprintf(`{"id":993320,"label":"stet-rp-01","actual_status":"running","intended_status":"running","cur_state":"running","gpu_name":"RTX 4090","dph_base":0.50,"dph_total":0.50,"storage_cost":0,"inet_up_cost":0.10,"inet_up_billed":%.0f,"start_date":%d}`, 20*vastBilledKiBPerGiB, t0.Unix())
 		combined := fmt.Sprintf(`{"id":993320,"label":"stet-rp-01","actual_status":"running","intended_status":"running","cur_state":"running","gpu_name":"RTX 4090","dph_base":0.50,"dph_total":0.50,"storage_cost":0,"inet_down_cost":0.10,"transfer_cost":3.50,"start_date":%d}`, t0.Unix())
 
 		// Order A: down ($1) -> up ($2) -> repeat up ($2) = $3.00 (NOT $2.00, NOT $5.00)!
@@ -11604,15 +11604,15 @@ func TestReview34ExaminerOnstartLimitPartialTransferAndOfflineBilling(t *testing
 		}{
 			{
 				name:   "down_priced_up_unpriced_then_up_priced",
-				poll1:  fmt.Sprintf(`{"id":993410,"label":"stet-rp-01","actual_status":"running","intended_status":"running","cur_state":"running","gpu_name":"RTX 4090","dph_base":0.50,"dph_total":0.50,"storage_cost":0,"inet_down_cost":0.10,"inet_down_billed":20.0,"inet_up_billed":3.0,"start_date":%d}`, t0.Unix()),
-				poll2:  fmt.Sprintf(`{"id":993410,"label":"stet-rp-01","actual_status":"running","intended_status":"running","cur_state":"running","gpu_name":"RTX 4090","dph_base":0.50,"dph_total":0.50,"storage_cost":0,"inet_up_cost":0.10,"inet_up_billed":3.0,"start_date":%d}`, t0.Unix()),
+				poll1:  fmt.Sprintf(`{"id":993410,"label":"stet-rp-01","actual_status":"running","intended_status":"running","cur_state":"running","gpu_name":"RTX 4090","dph_base":0.50,"dph_total":0.50,"storage_cost":0,"inet_down_cost":0.10,"inet_down_billed":%.0f,"inet_up_billed":%.0f,"start_date":%d}`, 20*vastBilledKiBPerGiB, 3*vastBilledKiBPerGiB, t0.Unix()),
+				poll2:  fmt.Sprintf(`{"id":993410,"label":"stet-rp-01","actual_status":"running","intended_status":"running","cur_state":"running","gpu_name":"RTX 4090","dph_base":0.50,"dph_total":0.50,"storage_cost":0,"inet_up_cost":0.10,"inet_up_billed":%.0f,"start_date":%d}`, 3*vastBilledKiBPerGiB, t0.Unix()),
 				wantP1: 2.05,
 				wantP2: 2.35,
 			},
 			{
 				name:   "up_priced_down_unpriced_then_down_priced",
-				poll1:  fmt.Sprintf(`{"id":993410,"label":"stet-rp-01","actual_status":"running","intended_status":"running","cur_state":"running","gpu_name":"RTX 4090","dph_base":0.50,"dph_total":0.50,"storage_cost":0,"inet_up_cost":0.10,"inet_up_billed":20.0,"inet_down_billed":3.0,"start_date":%d}`, t0.Unix()),
-				poll2:  fmt.Sprintf(`{"id":993410,"label":"stet-rp-01","actual_status":"running","intended_status":"running","cur_state":"running","gpu_name":"RTX 4090","dph_base":0.50,"dph_total":0.50,"storage_cost":0,"inet_down_cost":0.10,"inet_down_billed":3.0,"start_date":%d}`, t0.Unix()),
+				poll1:  fmt.Sprintf(`{"id":993410,"label":"stet-rp-01","actual_status":"running","intended_status":"running","cur_state":"running","gpu_name":"RTX 4090","dph_base":0.50,"dph_total":0.50,"storage_cost":0,"inet_up_cost":0.10,"inet_up_billed":%.0f,"inet_down_billed":%.0f,"start_date":%d}`, 20*vastBilledKiBPerGiB, 3*vastBilledKiBPerGiB, t0.Unix()),
+				poll2:  fmt.Sprintf(`{"id":993410,"label":"stet-rp-01","actual_status":"running","intended_status":"running","cur_state":"running","gpu_name":"RTX 4090","dph_base":0.50,"dph_total":0.50,"storage_cost":0,"inet_down_cost":0.10,"inet_down_billed":%.0f,"start_date":%d}`, 3*vastBilledKiBPerGiB, t0.Unix()),
 				wantP1: 2.05,
 				wantP2: 2.35,
 			},
@@ -12210,8 +12210,8 @@ func TestReview35VastStatusChargesPricingAndOfflineExaminer(t *testing.T) {
 				}
 				extra := ""
 				if listingBilled.Load() {
-					// 20 GB @ $0.10/GB = $2.00 overlapping with /api/v0/charges!
-					extra = `,"inet_down_billed":20.0`
+					// 20 GiB @ $0.10/GiB = $2.00 overlapping with /api/v0/charges!
+					extra = fmt.Sprintf(`,"inet_down_billed":%.0f`, 20*vastBilledKiBPerGiB)
 				}
 				// $0.10/GB ingress -> 6 GB pre-launch FixedCost estimate = $0.60, $0.05/h compute.
 				_, _ = w.Write([]byte(fmt.Sprintf(
@@ -13009,8 +13009,8 @@ func TestReview36BillingLifecycleAndExaminerFreeStorage(t *testing.T) {
 			case r.Method == "GET" && r.URL.Path == "/api/v1/instances/":
 				// Cumulative 20 GB @ $0.10/GB = $2.00 first observed after midnight (at 01:00 Day 2).
 				_, _ = w.Write([]byte(fmt.Sprintf(
-					`{"instances":[{"id":993603,"label":"stet-rp-01","actual_status":"running","intended_status":"running","cur_state":"running","gpu_name":"RTX 4090","dph_base":0.05,"dph_total":0.05,"inet_down_cost":0.10,"inet_down_billed":20.0,"start_date":%d}],"next_token":null}`,
-					day1.Unix(),
+					`{"instances":[{"id":993603,"label":"stet-rp-01","actual_status":"running","intended_status":"running","cur_state":"running","gpu_name":"RTX 4090","dph_base":0.05,"dph_total":0.05,"inet_down_cost":0.10,"inet_down_billed":%.0f,"start_date":%d}],"next_token":null}`,
+					20*vastBilledKiBPerGiB, day1.Unix(),
 				)))
 			case r.Method == "GET" && r.URL.Path == "/api/v0/charges":
 				var filt struct {
@@ -15690,8 +15690,8 @@ func TestReview39DurableLabelSecondExaminerRepairBalanceCursorAndUnwritableCheck
 			case r.Method == "GET" && r.URL.Path == "/api/v1/instances/":
 				// Cumulative listing counter still reports $5.00 (50 GB @ $0.10/GB) on Nov 29!
 				_, _ = w.Write([]byte(fmt.Sprintf(
-					`{"instances":[{"id":993903,"label":%q,"actual_status":"running","intended_status":"running","cur_state":"running","gpu_name":"RTX 4090","dph_base":0.05,"dph_total":0.05,"disk_space":80,"inet_down_cost":0.10,"inet_down_billed":50.0,"start_date":%d}],"next_token":null}`,
-					f.keys[0].Handle, nov27.Unix(),
+					`{"instances":[{"id":993903,"label":%q,"actual_status":"running","intended_status":"running","cur_state":"running","gpu_name":"RTX 4090","dph_base":0.05,"dph_total":0.05,"disk_space":80,"inet_down_cost":0.10,"inet_down_billed":%.0f,"start_date":%d}],"next_token":null}`,
+					f.keys[0].Handle, 50*vastBilledKiBPerGiB, nov27.Unix(),
 				)))
 			case r.Method == "GET" && r.URL.Path == "/api/v0/charges":
 				sf := r.URL.Query().Get("select_filters")
@@ -23691,7 +23691,7 @@ func TestReview44(t *testing.T) {
 									"id": 884, "label": k1.Handle, "gpu_name": "RTX 4090",
 									"actual_status": "running", "cur_state": "running",
 									"dph_total": 0.05, "dph_base": 0.05,
-									"inet_down_billed": 20.0, "inet_down_cost": 0.05,
+									"inet_down_billed": 20.0 * vastBilledKiBPerGiB, "inet_down_cost": 0.05,
 									"start_date": float64(t0.Add(-1 * time.Hour).Unix()),
 								},
 							},
@@ -23706,7 +23706,7 @@ func TestReview44(t *testing.T) {
 									"id": 884, "label": k1.Handle, "gpu_name": "RTX 4090",
 									"actual_status": "running", "cur_state": "running",
 									"dph_total": 0.05, "dph_base": 0.05,
-									"inet_down_billed": 5.0, "inet_down_cost": 0.20,
+									"inet_down_billed": 5.0 * vastBilledKiBPerGiB, "inet_down_cost": 0.20,
 									"start_date": float64(t0.Add(-1 * time.Hour).Unix()),
 								},
 							},
@@ -23720,7 +23720,7 @@ func TestReview44(t *testing.T) {
 								"id": 884, "label": k1.Handle, "gpu_name": "RTX 4090",
 								"actual_status": "running", "cur_state": "running",
 								"dph_total": 0.05, "dph_base": 0.05,
-								"inet_down_billed": 20.0, "inet_down_cost": 0.05,
+								"inet_down_billed": 20.0 * vastBilledKiBPerGiB, "inet_down_cost": 0.05,
 								"start_date": float64(t0.Add(-1 * time.Hour).Unix()),
 							},
 							{
@@ -25324,7 +25324,7 @@ func TestReview45(t *testing.T) {
 		}
 		// Poll 3 sees priced 20 GB * $0.10 = $2.00 -> clears DownUnpriced and records $2.00!
 		var instPriced vastInstance
-		if err := json.Unmarshal([]byte(`{"id":701,"label":"stet-rp-01","actual_status":"running","dph_total":0.40,"inet_down_billed":20,"inet_down_cost":0.10}`), &instPriced); err != nil {
+		if err := json.Unmarshal([]byte(fmt.Sprintf(`{"id":701,"label":"stet-rp-01","actual_status":"running","dph_total":0.40,"inet_down_billed":%.0f,"inet_down_cost":0.10}`, 20*vastBilledKiBPerGiB)), &instPriced); err != nil {
 			t.Fatal(err)
 		}
 		seq.mergeReading(vastInstanceTransferReading(instPriced), true, "running", t0, t0.Add(3*time.Minute))
@@ -25754,4 +25754,69 @@ func TestReview45(t *testing.T) {
 			}
 		})
 	})
+}
+
+func TestVastLiveUnitsAndScopedBillingKey(t *testing.T) {
+	// Live Vast.ai instance 63143689 returned inet_down_billed in KiB (36761.6 = 35.9 MiB) and
+	// inet_down_cost in $/GiB ($5.3333/TiB / 1024 = $0.0052083333/GiB), so real transfer cost is
+	// ~$0.000188 — NOT $196.96.
+	var liveInst vastInstance
+	if err := json.Unmarshal([]byte(`{
+		"id": 63143689,
+		"label": "stet-rp-01",
+		"actual_status": "running",
+		"dph_total": 0.5155555555555555,
+		"inet_down_billed": 36761.6,
+		"inet_down_cost": 0.005208333333333333,
+		"inet_up_billed": 1054.72,
+		"inet_up_cost": 0.005208333333333333
+	}`), &liveInst); err != nil {
+		t.Fatal(err)
+	}
+	tr := vastInstanceTransferReading(liveInst)
+	wantDown := (36761.6 / vastBilledKiBPerGiB) * 0.005208333333333333
+	wantUp := (1054.72 / vastBilledKiBPerGiB) * 0.005208333333333333
+	if !tr.Observed || math.Abs(tr.Down-wantDown) > 1e-9 || math.Abs(tr.Up-wantUp) > 1e-9 || tr.Effective > 0.01 {
+		t.Fatalf("live Vast KiB transfer reading inflated: got %+v (want down=%.6f up=%.6f)", tr, wantDown, wantUp)
+	}
+
+	// A 164 GiB download (171966464 KiB) at $0.0052083333/GiB costs ~$0.8542.
+	var bigInst vastInstance
+	if err := json.Unmarshal([]byte(`{"id":2,"inet_down_billed":171966464,"inet_down_cost":0.005208333333333333}`), &bigInst); err != nil {
+		t.Fatal(err)
+	}
+	trBig := vastInstanceTransferReading(bigInst)
+	if wantBig := 164.0 * 0.005208333333333333; math.Abs(trBig.Down-wantBig) > 1e-6 {
+		t.Fatalf("164 GiB KiB transfer reading: got %.6f, want %.6f", trBig.Down, wantBig)
+	}
+
+	// A least-privilege Vast.ai API key lacking billing_read returns HTTP 401 mentioning
+	// billing_read on /api/v0/charges; TransferChargesDetailed must treat it as Unsupported=true
+	// (falling back to instance counters) while still failing closed on generic 401 key errors.
+	t0 := time.Date(2026, 11, 29, 8, 40, 0, 0, time.UTC)
+	scopedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v0/charges" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"auth_error","msg":"Authorization Error. Your key lacks the billing_read permission group which is required for this action."}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer scopedSrv.Close()
+	vmScoped := newVast(scopedSrv.URL, "scoped-key")
+	res, err := vmScoped.TransferChargesDetailed(context.Background(), t0, t0)
+	if err != nil || !res.Unsupported {
+		t.Fatalf("401 lacking billing_read must return Unsupported=true, nil err; got res=%+v err=%v", res, err)
+	}
+
+	badKeySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"auth_error","msg":"Invalid API key"}`))
+	}))
+	defer badKeySrv.Close()
+	vmBad := newVast(badKeySrv.URL, "bad-key")
+	resBad, errBad := vmBad.TransferChargesDetailed(context.Background(), t0, t0)
+	if errBad == nil || resBad.Unsupported {
+		t.Fatalf("generic 401 Invalid API key must still fail closed (not Unsupported); got res=%+v err=%v", resBad, errBad)
+	}
 }

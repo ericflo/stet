@@ -687,6 +687,11 @@ func vastStoppedDiskCostUnknown(state, status string, i vastInstance, basePrice,
 	return true
 }
 
+// vastBilledKiBPerGiB converts Vast.ai's instance-level inet_down_billed / inet_up_billed fields
+// (reported in KiB, e.g. 36761.6 = 35.9 MiB on a fresh container pull, 171966464 = 164 GiB on a
+// 149 GB model pull) into GiB to match inet_down_cost / inet_up_cost ($/GiB = internet_*_cost_per_tb / 1024).
+const vastBilledKiBPerGiB = 1024.0 * 1024.0
+
 // vastInstanceTransferReading extracts provider-reported observed transfer spend broken down by
 // direction (inet_down_billed / inet_up_billed with confirmed unit rates) and any authoritative
 // combined transfer_cost, so alternating partial directional polls merge cumulatively without
@@ -709,7 +714,7 @@ func vastInstanceTransferReading(i vastInstance) transferReading {
 		} else if *i.InetDownBilled > 0 {
 			if !nonNegFinite(i.InetDownCost) || (i.InetDownCost == 0 && !i.inetDownCostSet) {
 				tr.DownUnpriced = true
-			} else if d := *i.InetDownBilled * i.InetDownCost; nonNegFinite(d) {
+			} else if d := (*i.InetDownBilled / vastBilledKiBPerGiB) * i.InetDownCost; nonNegFinite(d) {
 				tr.Down = d
 				tr.DownObserved = true
 			} else {
@@ -726,7 +731,7 @@ func vastInstanceTransferReading(i vastInstance) transferReading {
 		} else if *i.InetUpBilled > 0 {
 			if !nonNegFinite(i.InetUpCost) || (i.InetUpCost == 0 && !i.inetUpCostSet) {
 				tr.UpUnpriced = true
-			} else if u := *i.InetUpBilled * i.InetUpCost; nonNegFinite(u) {
+			} else if u := (*i.InetUpBilled / vastBilledKiBPerGiB) * i.InetUpCost; nonNegFinite(u) {
 				tr.Up = u
 				tr.UpObserved = true
 			} else {
@@ -1993,8 +1998,10 @@ func (m *vastMarket) TransferChargesDetailed(ctx context.Context, from, to time.
 			var raw json.RawMessage
 			status, err := m.a.doOnce(ctx, "GET", "/api/v0/charges?"+q.Encode(), nil, &raw)
 			if err != nil {
+				lacksBillingScope := (status == http.StatusUnauthorized || status == http.StatusForbidden) &&
+					strings.Contains(strings.ToLower(err.Error()), "billing_read")
 				if !succeededAnyPage && !m.chargesSupported.Load() && page == 0 && day.Equal(toDay) &&
-					(status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented) {
+					(status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented || lacksBillingScope) {
 					return datedChargesResult{Unsupported: true}, nil
 				}
 				dayOK = false
