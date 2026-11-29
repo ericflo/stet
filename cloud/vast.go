@@ -558,6 +558,9 @@ func vastInstanceRental(i vastInstance) Rental {
 	diskCost = vastStoppedDiskCost(state, i.DPHTotal, basePrice, diskCost)
 	diskCostUnknown := vastStoppedDiskCostUnknown(state, status, i, basePrice, diskCost)
 	fixedEst := workerOfferTransferDollars(i.InetDownCost, workerGraderDownloadGB)
+	if strings.HasPrefix(name, examinerLabelPrefix) {
+		fixedEst = examinerOfferTransferDollars(i.InetDownCost)
+	}
 	tr := vastInstanceTransferReading(i)
 	var created time.Time
 	if i.StartDate > 0 {
@@ -1189,6 +1192,7 @@ func (m *vastMarket) TransferChargesDetailed(ctx context.Context, from, to time.
 		Amount float64 `json:"amount"`
 	}
 	type vastChargeRow struct {
+		ID         json.RawMessage  `json:"id"`
 		Start      float64          `json:"start"`
 		End        float64          `json:"end"`
 		Day        float64          `json:"day"`
@@ -1201,23 +1205,19 @@ func (m *vastMarket) TransferChargesDetailed(ctx context.Context, from, to time.
 	outMap := map[string]map[string]dayTransferCharge{}
 	completeDays := map[string]bool{}
 	dayErrors := map[string]error{}
-	addCharge := func(cid, dayKey, kind string, amount float64) {
-		if cid == "" || !validRate(amount) {
-			return
+	mergeDayMap := func(dayKey string, src map[string]dayTransferCharge) {
+		for cid, dv := range src {
+			if cid == "" || (dv.Down <= 1e-9 && dv.Up <= 1e-9) {
+				continue
+			}
+			if outMap[cid] == nil {
+				outMap[cid] = map[string]dayTransferCharge{}
+			}
+			cur := outMap[cid][dayKey]
+			cur.Down += dv.Down
+			cur.Up += dv.Up
+			outMap[cid][dayKey] = cur
 		}
-		if outMap[cid] == nil {
-			outMap[cid] = map[string]dayTransferCharge{}
-		}
-		cur := outMap[cid][dayKey]
-		switch strings.ToLower(strings.TrimSpace(kind)) {
-		case "bwd":
-			cur.Down += amount
-		case "bwu":
-			cur.Up += amount
-		default:
-			return
-		}
-		outMap[cid][dayKey] = cur
 	}
 	var firstErr error
 	succeededAnyPage := false
@@ -1244,6 +1244,26 @@ func (m *vastMarket) TransferChargesDetailed(ctx context.Context, from, to time.
 		after := ""
 		dayOK := true
 		completedPages := false
+		cursorLoopOrTrunc := false
+		seenTokens := map[string]bool{}
+		seenRowIDs := map[string]bool{}
+		dayMap := map[string]dayTransferCharge{}
+		page0Map := map[string]dayTransferCharge{}
+		addDayCharge := func(dst map[string]dayTransferCharge, cid, kind string, amount float64) {
+			if cid == "" || !validRate(amount) {
+				return
+			}
+			cur := dst[cid]
+			switch strings.ToLower(strings.TrimSpace(kind)) {
+			case "bwd":
+				cur.Down += amount
+			case "bwu":
+				cur.Up += amount
+			default:
+				return
+			}
+			dst[cid] = cur
+		}
 		for page := 0; page < 50; page++ {
 			q := url.Values{
 				"select_filters": {string(filters)},
@@ -1254,12 +1274,8 @@ func (m *vastMarket) TransferChargesDetailed(ctx context.Context, from, to time.
 			if after != "" {
 				q.Set("after_token", after)
 			}
-			var resp struct {
-				Results   []vastChargeRow `json:"results"`
-				Charges   []vastChargeRow `json:"charges"`
-				NextToken *string         `json:"next_token"`
-			}
-			status, err := m.a.doOnce(ctx, "GET", "/api/v0/charges?"+q.Encode(), nil, &resp)
+			var raw json.RawMessage
+			status, err := m.a.doOnce(ctx, "GET", "/api/v0/charges?"+q.Encode(), nil, &raw)
 			if err != nil {
 				if !succeededAnyPage && page == 0 && day.Equal(toDay) &&
 					(status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented) {
@@ -1271,16 +1287,84 @@ func (m *vastMarket) TransferChargesDetailed(ctx context.Context, from, to time.
 					firstErr = err
 				}
 				if status == 0 || status == http.StatusTooManyRequests || status >= 500 || ctx.Err() != nil {
+					// Preserve verified non-looping pages fetched before this transient error.
+					mergeDayMap(dayKey, dayMap)
 					return datedChargesResult{ByContract: outMap, CompleteDays: completeDays, DayErrors: dayErrors}, firstErr
 				}
 				break
 			}
+			var pageErr error
+			if status != http.StatusOK {
+				pageErr = fmt.Errorf("Vast.ai charges for %s returned unexpected HTTP %d", dayKey, status)
+			} else if len(bytes.TrimSpace(raw)) == 0 {
+				pageErr = fmt.Errorf("Vast.ai charges for %s returned empty body", dayKey)
+			}
+			var resp struct {
+				Success   *bool            `json:"success"`
+				Error     string           `json:"error"`
+				Msg       string           `json:"msg"`
+				Results   *[]vastChargeRow `json:"results"`
+				Charges   *[]vastChargeRow `json:"charges"`
+				NextToken *string          `json:"next_token"`
+			}
+			if pageErr == nil {
+				if uerr := json.Unmarshal(raw, &resp); uerr != nil {
+					pageErr = fmt.Errorf("Vast.ai charges for %s returned invalid JSON: %w", dayKey, uerr)
+				} else if resp.Success != nil && !*resp.Success {
+					detail := strings.TrimSpace(resp.Msg)
+					if detail == "" {
+						detail = strings.TrimSpace(resp.Error)
+					}
+					if detail != "" {
+						pageErr = fmt.Errorf("Vast.ai charges for %s returned success=false: %s", dayKey, detail)
+					} else {
+						pageErr = fmt.Errorf("Vast.ai charges for %s returned success=false", dayKey)
+					}
+				} else if resp.Results == nil && resp.Charges == nil {
+					pageErr = fmt.Errorf("Vast.ai charges for %s omitted results/charges array", dayKey)
+				}
+			}
+			// Validate cursor progression BEFORE accepting this page's rows so a self-repeating
+			// cursor, empty-string cursor, or multi-page cursor cycle never marks the day complete
+			// or re-adds previously seen pages into durable max-watermark ledgers.
+			nextTok := ""
+			hasNextTok := false
+			if pageErr == nil && resp.NextToken != nil {
+				nextTok = *resp.NextToken
+				if strings.TrimSpace(nextTok) == "" {
+					pageErr = fmt.Errorf("Vast.ai charges pagination for %s returned empty non-null next_token", dayKey)
+				} else if nextTok == after || seenTokens[nextTok] {
+					pageErr = fmt.Errorf("Vast.ai charges pagination for %s repeated cursor %q", dayKey, nextTok)
+					cursorLoopOrTrunc = true
+				} else {
+					hasNextTok = true
+				}
+			}
+			if pageErr != nil {
+				dayOK = false
+				dayErrors[dayKey] = pageErr
+				if firstErr == nil {
+					firstErr = pageErr
+				}
+				break
+			}
 			succeededAnyPage = true
-			rows := resp.Results
-			if len(rows) == 0 && len(resp.Charges) > 0 {
-				rows = resp.Charges
+			if hasNextTok {
+				seenTokens[nextTok] = true
+			}
+			var rows []vastChargeRow
+			if resp.Results != nil && len(*resp.Results) > 0 {
+				rows = *resp.Results
+			} else if resp.Charges != nil && len(*resp.Charges) > 0 {
+				rows = *resp.Charges
 			}
 			for _, row := range rows {
+				if idStr := strings.TrimSpace(string(row.ID)); idStr != "" && idStr != "null" && idStr != `""` && idStr != "0" {
+					if seenRowIDs[idStr] {
+						continue
+					}
+					seenRowIDs[idStr] = true
+				}
 				rowType := strings.ToLower(strings.TrimSpace(row.Type))
 				cid := ""
 				if strings.HasPrefix(row.Source, "instance-") {
@@ -1305,23 +1389,30 @@ func (m *vastMarket) TransferChargesDetailed(ctx context.Context, from, to time.
 							sTS = row.Start
 						}
 						if vastChargeMatchesDay(sTS, eTS, row.Day, dayStart, nextDayStart) {
-							addCharge(cid, dayKey, it.Type, it.Amount)
+							addDayCharge(dayMap, cid, it.Type, it.Amount)
+							if page == 0 {
+								addDayCharge(page0Map, cid, it.Type, it.Amount)
+							}
 						}
 					}
 				} else if rowType == "bwd" || rowType == "bwu" {
 					if vastChargeMatchesDay(row.Start, row.End, row.Day, dayStart, nextDayStart) {
-						addCharge(cid, dayKey, rowType, row.Amount)
+						addDayCharge(dayMap, cid, rowType, row.Amount)
+						if page == 0 {
+							addDayCharge(page0Map, cid, rowType, row.Amount)
+						}
 					}
 				}
 			}
-			if resp.NextToken == nil || *resp.NextToken == "" || *resp.NextToken == after {
+			if !hasNextTok {
 				completedPages = true
 				break
 			}
-			after = *resp.NextToken
+			after = nextTok
 		}
 		if dayOK && !completedPages {
 			dayOK = false
+			cursorLoopOrTrunc = true
 			truncErr := fmt.Errorf("Vast.ai charges pagination for %s exceeded 50 pages", dayKey)
 			dayErrors[dayKey] = truncErr
 			if firstErr == nil {
@@ -1329,7 +1420,14 @@ func (m *vastMarket) TransferChargesDetailed(ctx context.Context, from, to time.
 			}
 		}
 		if dayOK {
+			mergeDayMap(dayKey, dayMap)
 			completeDays[dayKey] = true
+		} else if cursorLoopOrTrunc {
+			// On a cyclic or truncated cursor stream, preserve ONLY the single guaranteed-unrepeated
+			// page 0 so repeated un-ID'd rows across broken cursors can never poison durable ledgers.
+			mergeDayMap(dayKey, page0Map)
+		} else {
+			mergeDayMap(dayKey, dayMap)
 		}
 	}
 	return datedChargesResult{ByContract: outMap, CompleteDays: completeDays, DayErrors: dayErrors}, firstErr

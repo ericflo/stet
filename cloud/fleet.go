@@ -99,9 +99,14 @@ type Fleet struct {
 	chargesErr             map[string]error
 	chargesSyncedContracts map[string]map[string]bool
 	// examinerLabelIDs caches exact Vast.ai examiner label -> contract ID mappings observed in
-	// provider listings so materialized PendingRent reservations (InstanceID == "") reconcile
-	// their Vast /api/v0/charges invoices before worker admission.
-	examinerLabelIDs    map[string]string
+	// provider listings (mirrored durably in ledger.ExaminerLabels) so materialized PendingRent
+	// reservations (InstanceID == "") retain their contract ID and Vast /api/v0/charges invoices
+	// across subsequent listing omissions and restarts.
+	examinerLabelIDs map[string]string
+	// listedExaminers holds Vast.ai examiner instances observed in the latest listing that belong
+	// to this deployment (by owner prefix, saved InstanceID, or active ReservedLabel) so worker
+	// CLI admission counts every owned examiner's slot, rate, and dated billing charges.
+	listedExaminers     map[string]ExaminerInstance
 	vastRentalsAnswered bool
 	// sayMu serializes writes to f.out and concurrent appends/transitions on f.cur.Said from
 	// background examiner probe/proxy goroutines.
@@ -604,8 +609,52 @@ func (s *transferState) reconcileLegacyDatedCharges(start, now time.Time) bool {
 	}
 	// Pass 2: rebuild any authoritative per-day amount still missing from Dated=true entries
 	// (e.g. a ledger processed by 31016d2 that kept both days in s.Dated and lifetime Observed
-	// while dropping today's entry from transfer_charges).
+	// while dropping a day's entry from transfer_charges). Draw from THIS direction's unallocated
+	// balance (or genuinely unattributed Total/Observed balance) FIRST — never from the opposite
+	// direction's unallocated balance — so repairing an older missing invoice never erases an
+	// independent later-day cumulative increase or invents phantom cross-direction spend.
 	rebuilt := false
+	effObs := s.effectiveObserved()
+	totalUnalloc := max(0, effObs-s.chargesSum())
+	sumDownInit, sumUpInit := s.chargesSumByDir()
+	remDownCap, remUpCap := 0.0, 0.0
+	dirSum := 0.0
+	if s.DownObserved && nonNegFinite(s.Down) {
+		remDownCap = max(0, s.Down-sumDownInit)
+		dirSum += s.Down
+	}
+	if s.UpObserved && nonNegFinite(s.Up) {
+		remUpCap = max(0, s.Up-sumUpInit)
+		dirSum += s.Up
+	}
+	remSharedCap := max(0, effObs-dirSum)
+	consumeUnalloc := func(dir string, need float64) float64 {
+		if need <= 1e-9 || totalUnalloc <= 1e-9 {
+			return 0
+		}
+		taken := 0.0
+		if dir == "down" && remDownCap > 1e-9 {
+			t := min(need, min(remDownCap, totalUnalloc))
+			remDownCap -= t
+			totalUnalloc -= t
+			need -= t
+			taken += t
+		} else if dir == "up" && remUpCap > 1e-9 {
+			t := min(need, min(remUpCap, totalUnalloc))
+			remUpCap -= t
+			totalUnalloc -= t
+			need -= t
+			taken += t
+		}
+		if need > 1e-9 && remSharedCap > 1e-9 && totalUnalloc > 1e-9 {
+			t := min(need, min(remSharedCap, totalUnalloc))
+			remSharedCap -= t
+			totalUnalloc -= t
+			need -= t
+			taken += t
+		}
+		return taken
+	}
 	rebuildDir := func(day time.Time, dir string, target float64) {
 		if !validRate(target) {
 			return
@@ -614,8 +663,12 @@ func (s *transferState) reconcileLegacyDatedCharges(start, now time.Time) bool {
 		if need <= 1e-9 {
 			return
 		}
-		// Consume any remaining undated charges on or after `day` first so we never double-count.
-		s.absorbUndated(day, dir, need)
+		remNeed := max(0, need-consumeUnalloc(dir, need))
+		if remNeed > 1e-9 {
+			// Only absorb remaining later-day undated charges if this direction's unallocated
+			// balance did not already cover the missing authoritative day invoice.
+			s.absorbUndated(day, dir, remNeed)
+		}
 		chargeAt := day
 		if !start.IsZero() && startOfDay(start).Equal(day) && start.After(chargeAt) {
 			chargeAt = start.UTC()
@@ -685,6 +738,10 @@ func (s *transferState) promoteLegacyDatedCharges() bool {
 // matching-direction entries first, then later-day matching-direction entries earliest-first, then
 // same-day untyped entries, then later-day untyped entries earliest-first.
 func (s *transferState) absorbUndated(day time.Time, dir string, need float64) (absDir, absUntyped float64) {
+	return s.absorbUndatedFiltered(day, dir, need, false, false)
+}
+
+func (s *transferState) absorbUndatedFiltered(day time.Time, dir string, need float64, sameDayOnly, afterDayOnly bool) (absDir, absUntyped float64) {
 	if need <= 1e-9 || len(s.Charges) == 0 {
 		return 0, 0
 	}
@@ -728,10 +785,18 @@ func (s *transferState) absorbUndated(day time.Time, dir string, need float64) (
 		}
 		return taken
 	}
-	absDir += takePass(dir, true)
-	absDir += takePass(dir, false)
-	absUntyped += takePass("", true)
-	absUntyped += takePass("", false)
+	if !afterDayOnly {
+		absDir += takePass(dir, true)
+	}
+	if !sameDayOnly {
+		absDir += takePass(dir, false)
+	}
+	if !afterDayOnly {
+		absUntyped += takePass("", true)
+	}
+	if !sameDayOnly {
+		absUntyped += takePass("", false)
+	}
 	if absDir > 1e-9 || absUntyped > 1e-9 {
 		kept := s.Charges[:0]
 		for _, tc := range s.Charges {
@@ -791,7 +856,63 @@ func (s *transferState) mergeDatedCharges(days map[string]dayTransferCharge, sta
 			continue
 		}
 		prevEff := s.effectiveObserved()
-		prevLegacy := max(0, prevEff-s.chargesSum())
+		prevLegacyTotal := max(0, prevEff-s.chargesSum())
+		prevSumDown, prevSumUp := s.chargesSumByDir()
+		prevDownCap, prevUpCap := 0.0, 0.0
+		prevDirSum := 0.0
+		if s.DownObserved && nonNegFinite(s.Down) {
+			prevDownCap = max(0, s.Down-prevSumDown)
+			prevDirSum += s.Down
+		}
+		if s.UpObserved && nonNegFinite(s.Up) {
+			prevUpCap = max(0, s.Up-prevSumUp)
+			prevDirSum += s.Up
+		}
+		prevSharedCap := max(0, prevEff-prevDirSum)
+		debitPrevUntyped := func(dir string, amt float64) {
+			if amt <= 1e-9 {
+				return
+			}
+			if dir == "down" && prevDownCap > 1e-9 {
+				t := min(amt, prevDownCap)
+				prevDownCap -= t
+				amt -= t
+			} else if dir == "up" && prevUpCap > 1e-9 {
+				t := min(amt, prevUpCap)
+				prevUpCap -= t
+				amt -= t
+			}
+			if amt > 1e-9 && prevSharedCap > 1e-9 {
+				prevSharedCap = max(0, prevSharedCap-amt)
+			}
+		}
+		consumePrevLegacy := func(dir string, need float64) float64 {
+			if need <= 1e-9 || prevLegacyTotal <= 1e-9 {
+				return 0
+			}
+			taken := 0.0
+			if dir == "down" && prevDownCap > 1e-9 {
+				t := min(need, min(prevDownCap, prevLegacyTotal))
+				prevDownCap -= t
+				prevLegacyTotal -= t
+				need -= t
+				taken += t
+			} else if dir == "up" && prevUpCap > 1e-9 {
+				t := min(need, min(prevUpCap, prevLegacyTotal))
+				prevUpCap -= t
+				prevLegacyTotal -= t
+				need -= t
+				taken += t
+			}
+			if need > 1e-9 && prevSharedCap > 1e-9 && prevLegacyTotal > 1e-9 {
+				t := min(need, min(prevSharedCap, prevLegacyTotal))
+				prevSharedCap -= t
+				prevLegacyTotal -= t
+				need -= t
+				taken += t
+			}
+			return taken
+		}
 
 		if s.Dated == nil {
 			s.Dated = map[string]dayTransferCharge{}
@@ -810,23 +931,29 @@ func (s *transferState) mergeDatedCharges(days map[string]dayTransferCharge, sta
 
 		remDown := 0.0
 		if deltaDown > 1e-9 {
-			absDir, absUntyped := s.absorbUndated(day, "down", deltaDown)
-			remDown = max(0, deltaDown-absDir-absUntyped)
-			if remDown > 1e-9 && legacyEligible && prevLegacy > 1e-9 {
-				take := min(remDown, prevLegacy)
-				prevLegacy -= take
-				remDown -= take
+			absSameDir, absSameUntyped := s.absorbUndatedFiltered(day, "down", deltaDown, true, false)
+			debitPrevUntyped("down", absSameUntyped)
+			remDown = max(0, deltaDown-absSameDir-absSameUntyped)
+			if remDown > 1e-9 && legacyEligible {
+				remDown = max(0, remDown-consumePrevLegacy("down", remDown))
+			}
+			if remDown > 1e-9 {
+				absLaterDir, absLaterUntyped := s.absorbUndatedFiltered(day, "down", remDown, false, true)
+				remDown = max(0, remDown-absLaterDir-absLaterUntyped)
 			}
 			s.appendDatedCharge(chargeAt, deltaDown, "down")
 		}
 		remUp := 0.0
 		if deltaUp > 1e-9 {
-			absDir, absUntyped := s.absorbUndated(day, "up", deltaUp)
-			remUp = max(0, deltaUp-absDir-absUntyped)
-			if remUp > 1e-9 && legacyEligible && prevLegacy > 1e-9 {
-				take := min(remUp, prevLegacy)
-				prevLegacy -= take
-				remUp -= take
+			absSameDir, absSameUntyped := s.absorbUndatedFiltered(day, "up", deltaUp, true, false)
+			debitPrevUntyped("up", absSameUntyped)
+			remUp = max(0, deltaUp-absSameDir-absSameUntyped)
+			if remUp > 1e-9 && legacyEligible {
+				remUp = max(0, remUp-consumePrevLegacy("up", remUp))
+			}
+			if remUp > 1e-9 {
+				absLaterDir, absLaterUntyped := s.absorbUndatedFiltered(day, "up", remUp, false, true)
+				remUp = max(0, remUp-absLaterDir-absLaterUntyped)
 			}
 			s.appendDatedCharge(chargeAt, deltaUp, "up")
 		}
@@ -1798,9 +1925,11 @@ func (pr *pendingRent) dollarsBetween(from, to time.Time) float64 {
 }
 
 type ledger struct {
-	Pods         map[string]*podRecord                   `json:"pods"`
-	Pending      map[string]*pendingRent                 `json:"pending,omitempty"`
-	DatedCharges map[string]map[string]dayTransferCharge `json:"dated_charges,omitempty"` // ledgerKey(market, id) -> YYYY-MM-DD -> provider-dated bandwidth charges for owned contracts
+	Pods           map[string]*podRecord                   `json:"pods"`
+	Pending        map[string]*pendingRent                 `json:"pending,omitempty"`
+	DatedCharges   map[string]map[string]dayTransferCharge `json:"dated_charges,omitempty"`   // ledgerKey(market, id) -> YYYY-MM-DD -> provider-dated bandwidth charges for owned contracts
+	ExaminerLabels map[string]string                       `json:"examiner_labels,omitempty"` // exact Vast.ai reserved examiner label -> contract ID persisted across listing omissions & restarts
+	Examiners      map[string]*ExaminerInstance            `json:"examiners,omitempty"`       // owned Vast.ai examiner instances observed outside examiner.json, verified via Lookup before dropping
 }
 
 func (f *Fleet) readLedger() (*ledger, error) {
@@ -2528,7 +2657,9 @@ func (f *Fleet) noteWith(ctx context.Context, l *ledger, rentals []Rental, answe
 	if len(extra) > 0 {
 		rentals = append(rentals, extra...)
 	}
-	f.recordListedExaminerLabels(rentals, answered)
+	if _, err := f.recordListedExaminers(ctx, l, rentals, answered, now); err != nil {
+		return rentals, err
+	}
 	if syncBilling {
 		f.syncDatedCharges(ctx, l, answered, now)
 	} else {
@@ -2537,34 +2668,476 @@ func (f *Fleet) noteWith(ctx context.Context, l *ledger, rentals []Rental, answe
 	return rentals, f.writeLedger(l)
 }
 
-// recordListedExaminerLabels caches exact Vast.ai examiner label -> contract ID mappings observed
-// in provider listings so materialized PendingRent reservations (InstanceID == "") reconcile their
-// Vast /api/v0/charges invoices before worker admission.
-func (f *Fleet) recordListedExaminerLabels(rentals []Rental, answered map[string]bool) {
-	if !answered["vast"] {
-		f.vastRentalsAnswered = false
-		return
+func (f *Fleet) examinerOwnerIDErr() (string, error) {
+	if f.examiner != nil {
+		if id := f.examiner.ownerID(); id != "" {
+			return id, nil
+		}
 	}
-	f.vastRentalsAnswered = true
-	labels := map[string]string{}
-	for _, r := range rentals {
-		if r.Market == "vast" && r.ID != "" && strings.HasPrefix(r.Name, examinerLabelPrefix) {
-			if _, seen := labels[r.Name]; !seen {
-				labels[r.Name] = r.ID
+	return ensureExaminerOwner(f.o.Home, false)
+}
+
+func (f *Fleet) examinerFallbackRate() float64 {
+	if validRate(f.o.Examiner.MaxPrice) {
+		return f.o.Examiner.MaxPrice
+	}
+	return 1.50
+}
+
+func (f *Fleet) buildRetiredExtraExaminerRecord(l *ledger, prev ExaminerInstance, endedAt time.Time, why string) podRecord {
+	start := prev.Created
+	if start.IsZero() || start.After(endedAt) {
+		start = endedAt
+	}
+	alive := prev.ObservedLiveAt
+	if alive.IsZero() || alive.Before(start) {
+		alive = start
+	}
+	if alive.After(endedAt) {
+		alive = endedAt
+	}
+	price := prev.Price
+	if !validRate(price) || prev.PartialRate {
+		price = higherValidRate(price, f.examinerFallbackRate())
+		if why != "" {
+			why += " (provider rate unavailable; estimated at max price)"
+		} else {
+			why = "provider rate unavailable; estimated at max price"
+		}
+	}
+	ts := prev.transferState().clone()
+	if days := f.mergedDatedFor(l, "vast", prev.ID); len(days) > 0 {
+		ts.mergeDatedCharges(days, start, endedAt)
+	}
+	fixed := nonNegMax(prev.TransferDollars, 0)
+	rec := podRecord{
+		ID: prev.ID, Market: "vast", Handle: examinerLabelPrefix, GPU: "RTX 5090",
+		Cloud: "verified", Cost: price, DiskCost: max(0, prev.DiskCost), DiskCostUnknown: prev.DiskCostUnknown && !validRate(prev.DiskCost),
+		FixedCost: fixed, FixedCostEstimated: prev.TransferEstimated || fixed > 0,
+		Start: start, Alive: alive, Stopped: prev.Stopped, Offline: prev.Offline,
+		StoppedAt: prev.StoppedAt, StoppedSeen: prev.StoppedSeen, ResumeAt: prev.ResumeAt,
+		Segments: cloneBillingSegments(prev.Segments), End: endedAt,
+		For: "examiner", Why: why,
+	}
+	if rec.Stopped {
+		if !examinerStopConfirmed(rec.Stopped, prev.Unconfirmed, rec.StoppedSeen, endedAt) {
+			rec.markLiveAt(endedAt, time.Time{})
+		} else {
+			rec.markStoppedStateAt(endedAt, time.Time{}, rec.Offline)
+		}
+	} else {
+		rec.Alive = endedAt
+	}
+	rec.End = endedAt
+	rec.setTransferState(ts)
+	return rec
+}
+
+func rentalToExaminerInstance(r Rental, now time.Time) ExaminerInstance {
+	inst := ExaminerInstance{
+		ID:                    r.ID,
+		Label:                 r.Name,
+		State:                 r.State,
+		Status:                r.Status,
+		Stopped:               r.State == "stopped",
+		Offline:               r.State == "stopped" && r.Offline,
+		Price:                 r.Price,
+		BasePrice:             r.BasePrice,
+		DiskCost:              r.DiskCost,
+		DiskCostUnknown:       r.DiskCostUnknown,
+		TransferDollars:       nonNegMax(r.FixedCost, 0),
+		TransferEstimated:     r.FixedCostEstimated || nonNegMax(r.FixedCost, 0) > 0,
+		ObservedTransferCost:  r.ObservedTransferCost,
+		TransferObserved:      r.TransferObserved,
+		ObservedTransferDown:  r.ObservedTransferDown,
+		TransferDownObserved:  r.TransferDownObserved,
+		TransferDownUnpriced:  r.TransferDownUnpriced,
+		ObservedTransferUp:    r.ObservedTransferUp,
+		TransferUpObserved:    r.TransferUpObserved,
+		TransferUpUnpriced:    r.TransferUpUnpriced,
+		ObservedTransferTotal: r.ObservedTransferTotal,
+		TransferTotalObserved: r.TransferTotalObserved,
+		TransferTotalUnpriced: r.TransferTotalUnpriced,
+		PartialRate:           r.PartialRate,
+		Created:               r.Created,
+	}
+	if r.live() {
+		inst.ObservedLiveAt = now
+	} else if r.State == "stopped" {
+		inst.StoppedAt = resolveStopTime(r.Created, now, r.StoppedAt)
+		inst.StoppedSeen = now
+	}
+	normalizeFreshExaminerTransfer(&inst, now)
+	return inst
+}
+
+func (f *Fleet) listedExaminersSlice() []ExaminerInstance {
+	if len(f.listedExaminers) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(f.listedExaminers))
+	for id := range f.listedExaminers {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]ExaminerInstance, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, f.listedExaminers[id])
+	}
+	return out
+}
+
+// recordListedExaminers records currently listed Vast.ai examiner instances belonging to this
+// deployment (matching examinerBelongsToOwner, saved InstanceID, or active ReservedLabel),
+// persists owned examiners outside examiner.json into ledger.Examiners (verifying omissions via
+// Lookup before dropping or retiring them to spent.jsonl), and persists exact ReservedLabel ->
+// contract ID mappings in both memory and ledger.ExaminerLabels so subsequent listing omissions,
+// outages, or restarts never disconnect persisted invoices or drop active slots.
+func (f *Fleet) recordListedExaminers(ctx context.Context, l *ledger, rentals []Rental, answered map[string]bool, now time.Time) (bool, error) {
+	changed := false
+	ownerID, ownerErr := f.examinerOwnerIDErr()
+	if ownerErr != nil {
+		return false, ownerErr
+	}
+	exSt, exErr := f.examinerStateForBudget()
+	spentSum, _ := f.readSpentSummary()
+
+	// Hydrate in-memory label and owned-examiner caches from durable fleet.json (and mirror any
+	// previously observed in-memory entries back into l after a transient writeLedger failure) so
+	// restarts and outages preserve matched IDs and observed owned examiners.
+	if l != nil && len(l.ExaminerLabels) > 0 {
+		if f.examinerLabelIDs == nil {
+			f.examinerLabelIDs = map[string]string{}
+		}
+		for lbl, cid := range l.ExaminerLabels {
+			if lbl != "" && cid != "" && f.examinerLabelIDs[lbl] == "" {
+				f.examinerLabelIDs[lbl] = cid
 			}
 		}
 	}
-	f.examinerLabelIDs = labels
+	if l != nil && len(f.examinerLabelIDs) > 0 {
+		for lbl, cid := range f.examinerLabelIDs {
+			if lbl == "" || cid == "" {
+				continue
+			}
+			if l.ExaminerLabels == nil {
+				l.ExaminerLabels = map[string]string{}
+			}
+			if l.ExaminerLabels[lbl] == "" {
+				l.ExaminerLabels[lbl] = cid
+				changed = true
+			}
+		}
+	}
+	if l != nil && len(l.Examiners) > 0 {
+		if f.listedExaminers == nil {
+			f.listedExaminers = map[string]ExaminerInstance{}
+		}
+		for id, inst := range l.Examiners {
+			if id == "" || inst == nil {
+				continue
+			}
+			if prev, ok := f.listedExaminers[id]; ok {
+				f.listedExaminers[id] = mergeExaminerInstance(*inst, prev)
+			} else {
+				f.listedExaminers[id] = *inst
+			}
+		}
+	}
+	if l != nil && len(f.listedExaminers) > 0 {
+		for id, inst := range f.listedExaminers {
+			if id == "" {
+				continue
+			}
+			if l.Examiners == nil {
+				l.Examiners = map[string]*ExaminerInstance{}
+			}
+			if prev := l.Examiners[id]; prev == nil {
+				cp := inst
+				l.Examiners[id] = &cp
+				changed = true
+			}
+		}
+	}
+
+	isTrackedInState := func(cid string) bool {
+		if exSt == nil || cid == "" {
+			return false
+		}
+		if exSt.InstanceID == cid || f.resolveExaminerIDFor(l, exSt) == cid {
+			return true
+		}
+		for _, u := range exSt.Unresolved {
+			if u.ID == cid {
+				return true
+			}
+		}
+		for _, p := range exSt.PendingSpends {
+			if p.ID == cid {
+				return true
+			}
+		}
+		return false
+	}
+
+	if !answered["vast"] {
+		f.vastRentalsAnswered = false
+		// Conservatively mark unverified persisted owned examiners Unconfirmed during a listing
+		// outage so stopped contracts reserve compute rate and live contracts retain their slots.
+		for id, inst := range f.listedExaminers {
+			if inst.State != "ended" {
+				inst.Unconfirmed = true
+				f.listedExaminers[id] = inst
+			}
+		}
+		return changed, nil
+	}
+	f.vastRentalsAnswered = true
+	if f.examinerLabelIDs == nil {
+		f.examinerLabelIDs = map[string]string{}
+	}
+	prevTracked := map[string]ExaminerInstance{}
+	for id, inst := range f.listedExaminers {
+		prevTracked[id] = inst
+	}
+	if l != nil {
+		for id, inst := range l.Examiners {
+			if id != "" && inst != nil {
+				if prev, ok := prevTracked[id]; ok {
+					prevTracked[id] = mergeExaminerInstance(*inst, prev)
+				} else {
+					prevTracked[id] = *inst
+				}
+			}
+		}
+	}
+
+	listedNow := map[string]ExaminerInstance{}
+	listedRentals := map[string]Rental{}
+	bestLabelRental := map[string]Rental{}
+	for _, r := range rentals {
+		if r.Market != "vast" || r.ID == "" {
+			continue
+		}
+		owned := examinerBelongsToOwner(r.Name, ownerID) ||
+			(exSt != nil && ((exSt.InstanceID != "" && r.ID == exSt.InstanceID) ||
+				(exSt.ReservedLabel != "" && r.Name == exSt.ReservedLabel)))
+		if !owned {
+			continue
+		}
+		if prev, seen := listedRentals[r.ID]; !seen || betterRental(&prev, &r) {
+			listedRentals[r.ID] = r
+			inst := rentalToExaminerInstance(r, now)
+			if old, hadOld := prevTracked[r.ID]; hadOld {
+				inst = mergeExaminerInstance(old, inst)
+			}
+			listedNow[r.ID] = inst
+		}
+		if strings.HasPrefix(r.Name, examinerLabelPrefix) {
+			if prev, seen := bestLabelRental[r.Name]; !seen || betterRental(&prev, &r) {
+				bestLabelRental[r.Name] = r
+			}
+		}
+	}
+	listedLabels := map[string]string{}
+	for lbl, r := range bestLabelRental {
+		listedLabels[lbl] = r.ID
+		f.examinerLabelIDs[lbl] = r.ID
+		if l != nil {
+			if l.ExaminerLabels == nil {
+				l.ExaminerLabels = map[string]string{}
+			}
+			if l.ExaminerLabels[lbl] != r.ID {
+				l.ExaminerLabels[lbl] = r.ID
+				changed = true
+			}
+		}
+	}
+
+	// Verify any previously observed owned examiners that were omitted from this Vast listing via
+	// Lookup before dropping or retiring them (just like l.Pods), so transient listing omissions
+	// never drop slots, hourly rates, or already-persisted l.DatedCharges.
+	prevIDs := make([]string, 0, len(prevTracked))
+	for id := range prevTracked {
+		if _, ok := listedNow[id]; !ok {
+			prevIDs = append(prevIDs, id)
+		}
+	}
+	sort.Strings(prevIDs)
+	var vastLU rentalLookup
+	if vm := f.market("vast"); vm != nil {
+		vastLU, _ = vm.(rentalLookup)
+	}
+	for _, id := range prevIDs {
+		prev := prevTracked[id]
+		if spentSum != nil && (spentSum.hasContract("vast", id) || spentSum.byExaminerID[id]) {
+			continue
+		}
+		if exErr == nil && isTrackedInState(id) {
+			// examiner.json (+ l.ExaminerLabels for PendingRent) already tracks this contract
+			// durably across listing omissions.
+			continue
+		}
+		if prev.State == "ended" {
+			// Previously confirmed absent; retry durable retirement to spent.jsonl using the
+			// frozen confirmation timestamp (prev.ObservedLiveAt), never inflating to later `now`.
+			if !f.o.DryRun {
+				endedAt := prev.ObservedLiveAt
+				if endedAt.IsZero() || endedAt.After(now) {
+					endedAt = now
+				}
+				rec := f.buildRetiredExtraExaminerRecord(l, prev, endedAt, "owned examiner confirmed absent via provider lookup")
+				if err := appendExaminerSpend(f.spentLog(), rec); err == nil {
+					continue
+				}
+			}
+			listedNow[id] = prev
+			continue
+		}
+		if vastLU != nil {
+			fresh, exists, lerr := vastLU.Lookup(ctx, id)
+			switch {
+			case lerr == nil && exists && fresh != nil:
+				cur := rentalToExaminerInstance(*fresh, now)
+				listedNow[id] = mergeExaminerInstance(prev, cur)
+			case lerr == nil && !exists:
+				// Genuinely destroyed on Vast without a spent.jsonl row: retire cleanly so today's
+				// compute and persisted l.DatedCharges are preserved without holding a ghost slot.
+				rec := f.buildRetiredExtraExaminerRecord(l, prev, now, "owned examiner confirmed absent via provider lookup")
+				if !f.o.DryRun {
+					if err := appendExaminerSpend(f.spentLog(), rec); err == nil {
+						continue
+					}
+				}
+				prev.State = "ended"
+				prev.Stopped = rec.Stopped
+				prev.Offline = rec.Offline
+				prev.StoppedAt = rec.StoppedAt
+				prev.StoppedSeen = rec.StoppedSeen
+				prev.ResumeAt = rec.ResumeAt
+				prev.Segments = cloneBillingSegments(rec.Segments)
+				prev.Unconfirmed = false
+				prev.ObservedLiveAt = now
+				listedNow[id] = prev
+			default:
+				prev.Unconfirmed = true
+				listedNow[id] = prev
+			}
+			continue
+		}
+		prev.Unconfirmed = true
+		listedNow[id] = prev
+	}
+
+	f.listedExaminers = listedNow
+	if l != nil {
+		// Persist any owned examiners NOT tracked by examiner.json into l.Examiners (and prune
+		// retired/resolved ones) so fresh CLI processes and outage restarts retain them.
+		nextPersisted := map[string]*ExaminerInstance{}
+		for id, inst := range listedNow {
+			if spentSum != nil && (spentSum.hasContract("vast", id) || spentSum.byExaminerID[id]) {
+				continue
+			}
+			if exErr == nil && isTrackedInState(id) {
+				continue
+			}
+			cp := inst
+			nextPersisted[id] = &cp
+		}
+		if len(nextPersisted) != len(l.Examiners) {
+			changed = true
+		} else {
+			for id, cur := range nextPersisted {
+				old := l.Examiners[id]
+				if old == nil || old.State != cur.State || old.Unconfirmed != cur.Unconfirmed ||
+					math.Abs(old.Price-cur.Price) > 1e-9 || old.PartialRate != cur.PartialRate ||
+					old.Stopped != cur.Stopped || old.Offline != cur.Offline {
+					changed = true
+					break
+				}
+			}
+		}
+		if len(nextPersisted) == 0 {
+			l.Examiners = nil
+		} else {
+			l.Examiners = nextPersisted
+		}
+	}
+
+	// Prune stale label -> ID mappings ONLY once examiner.json is readable and the label is no
+	// longer listed AND no longer tied to an active reservation/state entry. Keep the active
+	// PendingRent ReservedLabel mapping EVEN IF cid is already in spent.jsonl so
+	// snapshotFromStateWithDatedResolvedExtra can still resolve effID and suppress the stale
+	// PendingRent entry without double-counting until examiner.json is cleared.
+	if exErr == nil {
+		keepMapping := func(lbl, cid string) bool {
+			if lbl == "" || cid == "" {
+				return false
+			}
+			if listedLabels[lbl] != "" {
+				return true
+			}
+			if exSt != nil && exSt.PendingRent && exSt.ReservedLabel == lbl {
+				return true
+			}
+			if spentSum != nil && (spentSum.hasContract("vast", cid) || spentSum.byExaminerID[cid]) {
+				return false
+			}
+			if _, stillTracked := listedNow[cid]; stillTracked {
+				return true
+			}
+			if exSt == nil {
+				return false
+			}
+			if exSt.InstanceID == cid {
+				return true
+			}
+			for _, u := range exSt.Unresolved {
+				if u.ID == cid {
+					return true
+				}
+			}
+			for _, p := range exSt.PendingSpends {
+				if p.ID == cid {
+					return true
+				}
+			}
+			return false
+		}
+		for lbl, cid := range f.examinerLabelIDs {
+			if !keepMapping(lbl, cid) {
+				delete(f.examinerLabelIDs, lbl)
+			}
+		}
+		if l != nil {
+			for lbl, cid := range l.ExaminerLabels {
+				if !keepMapping(lbl, cid) {
+					delete(l.ExaminerLabels, lbl)
+					changed = true
+				}
+			}
+			if len(l.ExaminerLabels) == 0 {
+				l.ExaminerLabels = nil
+			}
+		}
+	}
+	return changed, nil
 }
 
-func (f *Fleet) resolveExaminerLabel(label string) string {
-	if label == "" || len(f.examinerLabelIDs) == 0 {
+func (f *Fleet) resolveExaminerLabelFor(l *ledger, label string) string {
+	if label == "" {
 		return ""
 	}
-	return f.examinerLabelIDs[label]
+	if cid := f.examinerLabelIDs[label]; cid != "" {
+		return cid
+	}
+	if l != nil && len(l.ExaminerLabels) > 0 {
+		return l.ExaminerLabels[label]
+	}
+	return ""
 }
 
-func (f *Fleet) resolveExaminerID(st *examinerState) string {
+func (f *Fleet) resolveExaminerIDFor(l *ledger, st *examinerState) string {
 	if st == nil {
 		return ""
 	}
@@ -2572,7 +3145,7 @@ func (f *Fleet) resolveExaminerID(st *examinerState) string {
 		return st.InstanceID
 	}
 	if st.PendingRent && st.ReservedLabel != "" {
-		return f.resolveExaminerLabel(st.ReservedLabel)
+		return f.resolveExaminerLabelFor(l, st.ReservedLabel)
 	}
 	return ""
 }
@@ -2588,8 +3161,8 @@ func (f *Fleet) examinerStateForBudget() (*examinerState, error) {
 
 // hasOwnedBillingContract reports whether this fleet owns any active or recently active contract
 // (worker pod, pending worker create, retired spend row within [todayStart-24h, now], or
-// active/pending-rent/unresolved/pending-spend examiner contract) on `market` that could incur
-// unbilled dated charges today.
+// active/pending-rent/unresolved/pending-spend/listed examiner contract) on `market` that could
+// incur unbilled dated charges today.
 func (f *Fleet) hasOwnedBillingContract(l *ledger, spentSum *spentSummary, exSt *examinerState, market string, now time.Time) bool {
 	if market == "" {
 		return false
@@ -2617,18 +3190,23 @@ func (f *Fleet) hasOwnedBillingContract(l *ledger, spentSum *spentSummary, exSt 
 			}
 		}
 	}
-	if market == "vast" && exSt != nil {
-		if exSt.InstanceID != "" || (exSt.PendingRent && exSt.ReservedLabel != "") {
+	if market == "vast" {
+		if len(f.listedExaminers) > 0 || (l != nil && len(l.Examiners) > 0) {
 			return true
 		}
-		for _, u := range exSt.Unresolved {
-			if u.ID != "" {
+		if exSt != nil {
+			if exSt.InstanceID != "" || (exSt.PendingRent && exSt.ReservedLabel != "") {
 				return true
 			}
-		}
-		for _, p := range exSt.PendingSpends {
-			if p.ID != "" {
-				return true
+			for _, u := range exSt.Unresolved {
+				if u.ID != "" {
+					return true
+				}
+			}
+			for _, p := range exSt.PendingSpends {
+				if p.ID != "" {
+					return true
+				}
 			}
 		}
 	}
@@ -2679,7 +3257,7 @@ func (f *Fleet) syncDatedCharges(ctx context.Context, l *ledger, answered map[st
 		}
 	}
 	if exSt != nil {
-		if activeExID := f.resolveExaminerID(exSt); activeExID != "" {
+		if activeExID := f.resolveExaminerIDFor(l, exSt); activeExID != "" {
 			addOwned("vast", activeExID)
 		}
 		for _, u := range exSt.Unresolved {
@@ -2687,6 +3265,14 @@ func (f *Fleet) syncDatedCharges(ctx context.Context, l *ledger, answered map[st
 		}
 		for _, p := range exSt.PendingSpends {
 			addOwned("vast", p.ID)
+		}
+	}
+	for id := range f.listedExaminers {
+		addOwned("vast", id)
+	}
+	for id, ex := range l.Examiners {
+		if id != "" && ex != nil {
+			addOwned("vast", id)
 		}
 	}
 	mergeDayMap := func(dst map[string]dayTransferCharge, src map[string]dayTransferCharge) bool {
@@ -2810,18 +3396,30 @@ func (f *Fleet) syncDatedCharges(ctx context.Context, l *ledger, answered map[st
 				}
 			}
 		}
-		if m.Name() == "vast" && exSt != nil {
-			if f.resolveExaminerID(exSt) != "" {
-				considerFrom(exSt.Created)
-			}
-			for _, u := range exSt.Unresolved {
-				if u.ID != "" {
-					considerFrom(u.Created)
+		if m.Name() == "vast" {
+			if exSt != nil {
+				if f.resolveExaminerIDFor(l, exSt) != "" {
+					considerFrom(exSt.Created)
+				}
+				for _, u := range exSt.Unresolved {
+					if u.ID != "" {
+						considerFrom(u.Created)
+					}
+				}
+				for _, p := range exSt.PendingSpends {
+					if p.ID != "" {
+						considerFrom(p.Start)
+					}
 				}
 			}
-			for _, p := range exSt.PendingSpends {
-				if p.ID != "" {
-					considerFrom(p.Start)
+			for _, ex := range f.listedExaminers {
+				if ex.ID != "" {
+					considerFrom(ex.Created)
+				}
+			}
+			for _, ex := range l.Examiners {
+				if ex != nil && ex.ID != "" {
+					considerFrom(ex.Created)
 				}
 			}
 		}
@@ -2954,7 +3552,8 @@ func (f *Fleet) refreshStaleDatedCharges(ctx context.Context, l *ledger, _ map[s
 	exSt, _ := f.examinerStateForBudget()
 	// If an examiner PendingRent reservation has no resolved contract ID yet and Vast is configured,
 	// re-check Vast rentals before billing sync in case the instance materialized during offer search.
-	if exSt != nil && exSt.PendingRent && exSt.InstanceID == "" && exSt.ReservedLabel != "" && f.resolveExaminerLabel(exSt.ReservedLabel) == "" {
+	labelsChanged := false
+	if exSt != nil && exSt.PendingRent && exSt.InstanceID == "" && exSt.ReservedLabel != "" && f.resolveExaminerLabelFor(l, exSt.ReservedLabel) == "" {
 		if vm := f.market("vast"); vm != nil {
 			if rs, err := vm.Rentals(ctx); err == nil {
 				for i := range rs {
@@ -2962,7 +3561,13 @@ func (f *Fleet) refreshStaleDatedCharges(ctx context.Context, l *ledger, _ map[s
 						rs[i].Market = "vast"
 					}
 				}
-				f.recordListedExaminerLabels(rs, map[string]bool{"vast": true})
+				ch, rerr := f.recordListedExaminers(ctx, l, rs, map[string]bool{"vast": true}, now)
+				if rerr != nil {
+					return rerr
+				}
+				if ch {
+					labelsChanged = true
+				}
 			} else {
 				f.vastRentalsAnswered = false
 			}
@@ -2995,7 +3600,7 @@ func (f *Fleet) refreshStaleDatedCharges(ctx context.Context, l *ledger, _ map[s
 		}
 	}
 	if exSt != nil {
-		if activeExID := f.resolveExaminerID(exSt); activeExID != "" {
+		if activeExID := f.resolveExaminerIDFor(l, exSt); activeExID != "" {
 			addCurOwned("vast", activeExID)
 		}
 		for _, u := range exSt.Unresolved {
@@ -3007,6 +3612,14 @@ func (f *Fleet) refreshStaleDatedCharges(ctx context.Context, l *ledger, _ map[s
 			if p.ID != "" {
 				addCurOwned("vast", p.ID)
 			}
+		}
+	}
+	for id := range f.listedExaminers {
+		addCurOwned("vast", id)
+	}
+	for id, ex := range l.Examiners {
+		if id != "" && ex != nil {
+			addCurOwned("vast", id)
 		}
 	}
 	hasUnsyncedContract := func(market string) bool {
@@ -3038,10 +3651,14 @@ func (f *Fleet) refreshStaleDatedCharges(ctx context.Context, l *ledger, _ map[s
 			stale[m.Name()] = true
 		}
 	}
+	ledgerDirty := labelsChanged
 	if len(stale) > 0 {
-		if f.syncDatedCharges(ctx, l, stale, now) && !f.o.DryRun {
-			_ = f.writeLedger(l)
+		if f.syncDatedCharges(ctx, l, stale, now) {
+			ledgerDirty = true
 		}
+	}
+	if ledgerDirty && !f.o.DryRun {
+		_ = f.writeLedger(l)
 	}
 	if f.o.DailyBudget <= 0 {
 		return nil
@@ -3084,7 +3701,7 @@ func (f *Fleet) refreshStaleDatedCharges(ctx context.Context, l *ledger, _ map[s
 			return &billingCoverageError{Market: name, Err: fmt.Errorf("%s billing client does not support dated charges", marketTitle(name))}
 		}
 		if name == "vast" && exSt != nil && exSt.PendingRent && exSt.InstanceID == "" && exSt.ReservedLabel != "" &&
-			f.resolveExaminerLabel(exSt.ReservedLabel) == "" && !f.vastRentalsAnswered {
+			f.resolveExaminerLabelFor(l, exSt.ReservedLabel) == "" && !f.vastRentalsAnswered {
 			return &billingCoverageError{Market: name, Err: errors.New("Vast.ai instance listing unavailable to reconcile pending examiner reservation")}
 		}
 		synced := f.chargesSyncedAt[name]
@@ -3568,18 +4185,53 @@ func (f *Fleet) examinerSnapshot() (live int, hourly float64, accrued float64, e
 	return f.examinerSnapshotFor(nil)
 }
 
+func (f *Fleet) extraExaminersFor(l *ledger) []ExaminerInstance {
+	merged := map[string]ExaminerInstance{}
+	if l != nil {
+		for id, inst := range l.Examiners {
+			if id != "" && inst != nil {
+				merged[id] = *inst
+			}
+		}
+	}
+	for id, inst := range f.listedExaminers {
+		if id == "" {
+			continue
+		}
+		if prev, ok := merged[id]; ok {
+			merged[id] = mergeExaminerInstance(prev, inst)
+		} else {
+			merged[id] = inst
+		}
+	}
+	if len(merged) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(merged))
+	for id := range merged {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]ExaminerInstance, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, merged[id])
+	}
+	return out
+}
+
 func (f *Fleet) examinerSnapshotFor(l *ledger) (live int, hourly float64, accrued float64, err error) {
 	now := f.now()
 	datedFor := func(id string) map[string]dayTransferCharge {
 		return f.mergedDatedFor(l, "vast", id)
 	}
 	resolveLabel := func(label string) string {
-		return f.resolveExaminerLabel(label)
+		return f.resolveExaminerLabelFor(l, label)
 	}
+	extra := f.extraExaminersFor(l)
 	if f.examiner != nil {
-		return f.examiner.ActiveSnapshotWithDatedResolved(now, datedFor, resolveLabel)
+		return f.examiner.ActiveSnapshotWithDatedResolvedExtra(now, datedFor, resolveLabel, extra)
 	}
-	return activeExaminerFromDiskWithDatedResolved(f.o.Home, now, f.o.Examiner.Timeout, f.o.Examiner.MaxPrice, datedFor, resolveLabel)
+	return activeExaminerFromDiskWithDatedResolvedExtra(f.o.Home, now, f.o.Examiner.Timeout, f.o.Examiner.MaxPrice, datedFor, resolveLabel, extra)
 }
 
 // seeStart notes how long a machine took to first ask for work, if it was seen before it had.
@@ -4038,6 +4690,35 @@ func (f *Fleet) lookWith(ctx context.Context, syncBilling bool) (*View, error) {
 	v.ExaminerLive, v.ExaminerHourly, v.ExaminerAccrued = exLive, exHourly, exAccrued
 	v.Hourly += exHourly
 	v.Today += exAccrued
+	// Mirror worker unknown/partial rate gating for live/stopped owned examiners outside
+	// examiner.json (or lacking a known full launch rate in examiner.json) so incomplete rates
+	// never bypass --max-hourly.
+	exStForRate, _ := f.examinerStateForBudget()
+	pendingExIDs := map[string]bool{}
+	if exStForRate != nil {
+		for _, p := range exStForRate.PendingSpends {
+			if p.ID != "" {
+				pendingExIDs[p.ID] = true
+			}
+		}
+	}
+	for _, ex := range f.extraExaminersFor(l) {
+		if ex.ID == "" || ex.State == "ended" || ex.State == "gone" || pendingExIDs[ex.ID] || spentHasExaminer(f.o.Home, ex.ID) {
+			continue
+		}
+		savedHasFullRate := exStForRate != nil &&
+			(exStForRate.InstanceID == ex.ID || (exStForRate.PendingRent && f.resolveExaminerLabelFor(l, exStForRate.ReservedLabel) == ex.ID)) &&
+			validRate(exStForRate.Price)
+		if ex.State == "running" || ex.State == "starting" || ex.State == "unknown" || ex.Unconfirmed {
+			if !validRate(ex.Price) || (ex.PartialRate && !savedHasFullRate) {
+				v.noteUnknownRate("examiner:"+ex.ID, unknownRateLabel("vast", ex.ID, ex.Label))
+			}
+		} else if ex.Stopped && !ex.Offline {
+			if !validRate(ex.DiskCost) && ex.DiskCostUnknown {
+				v.noteUnknownRate("examiner:"+ex.ID, unknownRateLabel("vast", ex.ID, ex.Label))
+			}
+		}
+	}
 	return v, nil
 }
 
