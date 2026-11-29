@@ -2216,9 +2216,20 @@ func TestProbeFailedTeardownPersistsTerminatingForWorkersResolve(t *testing.T) {
 				if upErr == nil || len(rented) != 1 || probeID == "" {
 					t.Fatalf("expected launch writeLedger error with created rental, got rented=%+v err=%v", rented, upErr)
 				}
+				rawDisk, err := os.ReadFile(filepath.Join(f.o.Home, "fleet.json"))
+				if err != nil {
+					t.Fatalf("read raw fleet.json: %v", err)
+				}
+				var lDisk ledger
+				if err := json.Unmarshal(rawDisk, &lDisk); err != nil {
+					t.Fatalf("unmarshal raw fleet.json: %v", err)
+				}
+				if len(lDisk.Pending) != 1 || lDisk.Pods[ledgerKey("runpod", probeID)] != nil {
+					t.Fatalf("expected 1 pending reservation and 0 pods on disk after launch writeLedger failure, got %+v", lDisk)
+				}
 				lPre, err := f.readLedger()
-				if err != nil || len(lPre.Pending) != 1 || lPre.Pods[ledgerKey("runpod", probeID)] != nil {
-					t.Fatalf("expected 1 pending reservation and 0 pods on disk after launch writeLedger failure, got %+v err=%v", lPre, err)
+				if err != nil || len(lPre.Pending) != 0 || lPre.Pods[ledgerKey("runpod", probeID)] == nil {
+					t.Fatalf("expected in-memory retention to promote created pod over stale Pending, got %+v err=%v", lPre, err)
 				}
 
 				endErr := cmdDownRentalMeta(context.Background(), f, "runpod", probeID, rented[0])

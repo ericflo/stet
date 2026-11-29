@@ -497,7 +497,7 @@ func (p Policy) decideNext(w *Work, workers []*Worker, spentToday float64, now t
 				d.Release = append(d.Release, wk)
 			}
 		case "pending", "unconfirmed":
-			d.Live++
+			d.Live += max(1, wk.liveSlots())
 		case "terminating":
 			d.End = append(d.End, Ending{Worker: wk, Rental: wk.Rental, Why: "outstanding termination"})
 		case "stopped":
@@ -525,7 +525,7 @@ func (p Policy) decideNext(w *Work, workers []*Worker, spentToday float64, now t
 				d.End = append(d.End, Ending{Worker: wk, Why: why})
 				continue
 			}
-			d.Live++
+			d.Live += max(1, wk.liveSlots())
 			idle = append(idle, wk)
 			waitingIdle = append(waitingIdle, wk)
 		default:
@@ -533,7 +533,7 @@ func (p Policy) decideNext(w *Work, workers []*Worker, spentToday float64, now t
 				d.End = append(d.End, Ending{Worker: wk, Why: "it grades only, and no grade wants it yet"})
 				continue
 			}
-			d.Live++
+			d.Live += max(1, wk.liveSlots())
 			if st == "starting" {
 				starting++
 				idle = append(idle, wk)
@@ -547,7 +547,11 @@ func (p Policy) decideNext(w *Work, workers []*Worker, spentToday float64, now t
 		// to keptNearDraw warm runners are kept so the draw starts without cold-boot churn.
 		// Cap warm workers by remaining worker slots (p.MaxWorkers minus busy/pending workers) so
 		// a warm idle machine can never occupy a slot reserved for a required examiner.
-		busy := max(0, d.Live-len(idle))
+		idleSlots := 0
+		for _, wk := range idle {
+			idleSlots += max(1, wk.liveSlots())
+		}
+		busy := max(0, d.Live-idleSlots)
 		warmCap := max(0, p.MaxWorkers-busy)
 		kept := map[*Worker]bool{}
 		if p.nearExam(w, now) && warmCap > 0 {
@@ -558,8 +562,15 @@ func (p Policy) decideNext(w *Work, workers []*Worker, spentToday float64, now t
 				}
 			}
 			sort.SliceStable(fast, func(i, j int) bool { return fast[i].Speed > fast[j].Speed })
-			for _, wk := range fast[:min(len(fast), min(keptNearExam, warmCap))] {
+			keptCount, keptSlots := 0, 0
+			for _, wk := range fast {
+				slots := max(1, wk.liveSlots())
+				if keptCount >= keptNearExam || keptSlots+slots > warmCap {
+					continue
+				}
 				kept[wk] = true
+				keptCount++
+				keptSlots += slots
 			}
 		} else if p.nearDraw(w, now) && warmCap > 0 {
 			var warm []*Worker
@@ -575,8 +586,15 @@ func (p Policy) decideNext(w *Work, workers []*Worker, spentToday float64, now t
 				}
 				return warm[i].Speed > warm[j].Speed
 			})
-			for _, wk := range warm[:min(len(warm), min(keptNearDraw, warmCap))] {
+			keptCount, keptSlots := 0, 0
+			for _, wk := range warm {
+				slots := max(1, wk.liveSlots())
+				if keptCount >= keptNearDraw || keptSlots+slots > warmCap {
+					continue
+				}
 				kept[wk] = true
+				keptCount++
+				keptSlots += slots
 			}
 		}
 		for _, wk := range idle {
@@ -584,18 +602,20 @@ func (p Policy) decideNext(w *Work, workers []*Worker, spentToday float64, now t
 				continue
 			}
 			d.End = append(d.End, Ending{Worker: wk, Why: "nothing is waiting for it"})
-			d.Live--
+			d.Live = max(0, d.Live-max(1, wk.liveSlots()))
 		}
 		return d
 	}
 	if d.Live > p.MaxWorkers && len(waitingIdle) > 0 {
-		drop := min(d.Live-p.MaxWorkers, len(waitingIdle))
 		sort.SliceStable(waitingIdle, func(i, j int) bool { return waitingIdle[i].Speed < waitingIdle[j].Speed })
-		for _, wk := range waitingIdle[:drop] {
+		evicted := 0
+		for evicted < len(waitingIdle) && d.Live > p.MaxWorkers {
+			wk := waitingIdle[evicted]
 			d.End = append(d.End, Ending{Worker: wk, Why: "idle while a slot is needed under --max"})
-			d.Live--
+			d.Live = max(0, d.Live-max(1, wk.liveSlots()))
+			evicted++
 		}
-		waitingIdle = waitingIdle[drop:]
+		waitingIdle = waitingIdle[evicted:]
 	}
 	freshNeed := p.freshGraders(w)
 	shortFreshKeys := 0
@@ -606,11 +626,13 @@ func (p Policy) decideNext(w *Work, workers []*Worker, spentToday float64, now t
 		shortFreshKeys = wantExtra - extra
 		if extra > 0 {
 			if !budgetBlocked && d.Live+extra > p.MaxWorkers {
-				drop := min(d.Live+extra-p.MaxWorkers, len(waitingIdle))
 				sort.SliceStable(waitingIdle, func(i, j int) bool { return waitingIdle[i].Speed < waitingIdle[j].Speed })
-				for _, wk := range waitingIdle[:drop] {
+				for _, wk := range waitingIdle {
+					if d.Live+extra <= p.MaxWorkers {
+						break
+					}
 					d.End = append(d.End, Ending{Worker: wk, Why: "idle while a fresh machine is needed to break a dispute"})
-					d.Live--
+					d.Live = max(0, d.Live-max(1, wk.liveSlots()))
 				}
 			}
 			d.Target = min(max(d.Target, d.Live+extra), p.MaxWorkers)

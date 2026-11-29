@@ -6682,7 +6682,11 @@ func (f *Fleet) startExaminer(ctx context.Context) (func() error, error) {
 		ex.hfToken = creds["HF_TOKEN"]
 	}
 	ex.onSpent = func(rec podRecord) error {
-		return appendExaminerSpend(f.spentLog(), rec)
+		if err := appendExaminerSpend(f.spentLog(), rec); err != nil {
+			return err
+		}
+		f.pruneUnflushedExaminer(rec.ID)
+		return nil
 	}
 	addr, stopProxy, err := ex.Start(ctx)
 	if err != nil {

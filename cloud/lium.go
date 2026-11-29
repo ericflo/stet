@@ -152,7 +152,7 @@ func (m *liumMarket) Rent(ctx context.Context, o Offer, l Launch) (*Rental, erro
 	var tpl struct {
 		ID string `json:"id"`
 	}
-	if _, err := m.a.do(ctx, "POST", "/templates", map[string]any{
+	if _, err := m.a.doOnce(ctx, "POST", "/templates", map[string]any{
 		"name": "stet-" + l.Name + "-" + newID()[:8], "docker_image": liumImage, "docker_image_tag": liumImageTag,
 		"category": "PYTORCH", "volumes": []string{"/workspace"}, "environment": env, "startup_commands": liumCommand,
 		"is_private": true, "one_time_template": true,
@@ -175,22 +175,7 @@ func (m *liumMarket) Rent(ctx context.Context, o Offer, l Launch) (*Rental, erro
 		Success *bool  `json:"success"`
 		PodID   string `json:"pod_id"`
 	}
-	var status int
-	var err error
-	ambiguousPrev := false
-	for try := 0; try < 2; try++ {
-		out = struct {
-			Success *bool  `json:"success"`
-			PodID   string `json:"pod_id"`
-		}{}
-		status, err = m.a.doWith(ctx, "POST", "/executors/"+url.PathEscape(o.ID)+"/rent", idem, body, &out)
-		if errors.Is(err, errRequestNotSent) || !(status == 0 || status >= 500) || ctx.Err() != nil {
-			break
-		}
-		// Previous attempt reached (or may have reached) Lium with an ambiguous outcome (5xx/timeout):
-		// even if the retry now gets 409/400/ECONNREFUSED, the first attempt may have created a pod.
-		ambiguousPrev = true
-	}
+	status, err := m.a.doWithOnce(ctx, "POST", "/executors/"+url.PathEscape(o.ID)+"/rent", idem, body, &out)
 	findCreated := func() *Rental {
 		rs, lerr := m.Rentals(ctx)
 		if lerr != nil {
@@ -213,17 +198,6 @@ func (m *liumMarket) Rent(ctx context.Context, o Offer, l Launch) (*Rental, erro
 	switch {
 	case err == nil && out.PodID != "" && (out.Success == nil || *out.Success):
 		return &Rental{Market: "lium", ID: out.PodID, Name: l.Name, Card: o.Card, Price: o.Price, State: "starting", Status: "PENDING", Created: time.Now()}, nil
-	case ambiguousPrev:
-		// First attempt was ambiguous (5xx/timeout): never downgrade a subsequent retry failure
-		// (e.g. 409 already-rented, 400 consumed one-time template, or ECONNREFUSED) to a
-		// confirmed non-create! Try recovery by handle and otherwise return an ambiguous error.
-		if found := findCreated(); found != nil {
-			return found, nil
-		}
-		if err != nil {
-			return nil, fmt.Errorf("Lium rent outcome uncertain after ambiguous retry (%s)", firstLine(err.Error()))
-		}
-		return nil, fmt.Errorf("Lium answered %d to a rent retry without a pod", status)
 	case err == nil && out.Success != nil && !*out.Success:
 		return nil, fmt.Errorf("%w: Lium refused rent (%d)", errRentRejected, status)
 	case err == nil:

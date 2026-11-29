@@ -190,7 +190,7 @@ func (m *saladMarket) Rent(ctx context.Context, o Offer, l Launch) (*Rental, err
 	}
 	path := m.orgPath() + "/projects/" + url.PathEscape(m.project) + "/containers"
 	var out saladGroup
-	status, err := m.a.do(ctx, "POST", path, body, &out)
+	status, err := m.a.doOnce(ctx, "POST", path, body, &out)
 	if err != nil {
 		switch {
 		case errors.Is(err, errRequestNotSent):
@@ -214,6 +214,7 @@ type saladGroup struct {
 	ID           string    `json:"id"`
 	Name         string    `json:"name"`
 	DisplayName  string    `json:"display_name"`
+	Replicas     int       `json:"replicas"`
 	Priority     string    `json:"priority"`
 	CreateTime   time.Time `json:"create_time"`
 	CurrentState struct {
@@ -234,20 +235,32 @@ type saladGroup struct {
 }
 
 func saladState(status string) string {
-	switch status {
-	case "pending", "deploying":
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "pending", "deploying", "preparing":
 		return "starting"
 	case "running":
 		return "running"
 	case "stopped", "succeeded", "failed":
 		return "stopped"
 	}
-	return status
+	return "unknown"
 }
 
 func saladGroupRental(g saladGroup, byID map[string]saladClass) Rental {
-	r := Rental{Market: "salad", ID: g.Name, Name: g.DisplayName, State: saladState(g.CurrentState.Status), Status: g.CurrentState.Status, Created: g.CreateTime}
 	c := g.CurrentState.Counts
+	active := max(0, c.Allocating) + max(0, c.Creating) + max(0, c.Running) + max(0, c.Stopping)
+	state := saladState(g.CurrentState.Status)
+	if active > 0 && state != "starting" {
+		state = "running"
+	}
+	replicas := 1
+	if state == "running" || state == "starting" || state == "unknown" {
+		replicas = max(1, active, g.Replicas)
+	}
+	r := Rental{
+		Market: "salad", ID: g.Name, Name: g.DisplayName,
+		Replicas: replicas, State: state, Status: g.CurrentState.Status, Created: g.CreateTime,
+	}
 	switch {
 	case c.Running > 0:
 		r.Up, r.Phase = "yes", "running"
@@ -255,17 +268,43 @@ func saladGroupRental(g saladGroup, byID map[string]saladClass) Rental {
 		r.Up, r.Phase = "no", "creating: pulling the image"
 	case c.Allocating > 0:
 		r.Up, r.Phase = "no", "allocating: looking for a node"
+	case c.Stopping > 0:
+		r.Up, r.Phase = "no", "stopping"
 	default:
 		r.Up, r.Phase = "no", g.CurrentState.Status
 	}
 	r.Detail = r.Phase
+	if replicas > 1 {
+		r.Detail += fmt.Sprintf(" (%d replicas)", replicas)
+	}
 	if d := g.CurrentState.Description; d != nil && *d != "" {
 		r.Detail += ": " + *d
 	}
-	if cs := g.Container.Resources.GPUClasses; len(cs) > 0 {
-		if c, ok := byID[cs[0]]; ok {
-			r.Card, _ = saladCard(c.Name)
-			r.Price = c.price(g.Priority)
+	var unitPrice float64
+	missingClassPrice := false
+	for _, cid := range g.Container.Resources.GPUClasses {
+		sc, ok := byID[cid]
+		if !ok {
+			missingClassPrice = true
+			continue
+		}
+		p := sc.price(g.Priority)
+		if r.Card == "" {
+			r.Card, _ = saladCard(sc.Name)
+		}
+		if validRate(p) {
+			if p > unitPrice {
+				unitPrice = p
+				r.Card, _ = saladCard(sc.Name)
+			}
+		} else {
+			missingClassPrice = true
+		}
+	}
+	if validRate(unitPrice) {
+		r.Price = unitPrice * float64(replicas)
+		if missingClassPrice {
+			r.PartialRate = true
 		}
 	}
 	return r

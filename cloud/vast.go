@@ -236,37 +236,94 @@ func validateVastEnvelope(raw []byte) (map[string]json.RawMessage, error) {
 	return fields, nil
 }
 
-// decodeVastInstancesPage validates a Vast.ai /api/v1/instances/ response envelope and requires
-// an explicit JSON array in "instances" before accepting the page as fresh inventory.
-func decodeVastInstancesPage(raw []byte) ([]vastInstance, *string, error) {
+type vastInstancesPage struct {
+	Instances   []vastInstance
+	NextToken   *string
+	Count       *int
+	TotalCount  *int
+	LabelCounts map[string]int
+}
+
+// decodeVastInstancesPage validates a Vast.ai /api/v1/instances/ response envelope, requires
+// an explicit JSON array in "instances", and validates optional pagination metadata ("count",
+// "total_count", "label_counts") before accepting the page as fresh inventory.
+func decodeVastInstancesPage(raw []byte) (vastInstancesPage, error) {
+	var page vastInstancesPage
 	fields, err := validateVastEnvelope(raw)
 	if err != nil {
-		return nil, nil, err
+		return page, err
 	}
 	instRaw, ok := fields["instances"]
 	if !ok {
-		return nil, nil, &APIError{Market: "vast", Status: 200, Detail: "missing instances array in inventory response"}
+		return page, &APIError{Market: "vast", Status: 200, Detail: "missing instances array in inventory response"}
 	}
 	instTrim := bytes.TrimSpace(instRaw)
 	if len(instTrim) == 0 || instTrim[0] != '[' {
-		return nil, nil, &APIError{Market: "vast", Status: 200, Detail: "instances field is not a JSON array"}
+		return page, &APIError{Market: "vast", Status: 200, Detail: "instances field is not a JSON array"}
 	}
-	var instances []vastInstance
-	if err := json.Unmarshal(instTrim, &instances); err != nil {
-		return nil, nil, err
+	if err := json.Unmarshal(instTrim, &page.Instances); err != nil {
+		return page, err
 	}
-	var nextToken *string
+	for _, inst := range page.Instances {
+		if inst.ID <= 0 {
+			return page, &APIError{Market: "vast", Status: 200, Detail: fmt.Sprintf("inventory response returned instance with invalid id %d", inst.ID)}
+		}
+	}
 	if ntRaw, hasNT := fields["next_token"]; hasNT {
 		ntTrim := bytes.TrimSpace(ntRaw)
 		if len(ntTrim) > 0 && !bytes.Equal(ntTrim, []byte("null")) {
 			var tok string
 			if err := json.Unmarshal(ntTrim, &tok); err != nil {
-				return nil, nil, err
+				return page, err
 			}
-			nextToken = &tok
+			page.NextToken = &tok
 		}
 	}
-	return instances, nextToken, nil
+	if cRaw, hasC := fields["count"]; hasC {
+		cTrim := bytes.TrimSpace(cRaw)
+		if len(cTrim) > 0 && !bytes.Equal(cTrim, []byte("null")) {
+			var n int
+			if err := json.Unmarshal(cTrim, &n); err != nil {
+				return page, err
+			}
+			if n < 0 || n != len(page.Instances) {
+				return page, &APIError{Market: "vast", Status: 200, Detail: fmt.Sprintf("inventory page count %d does not match %d returned instances", n, len(page.Instances))}
+			}
+			page.Count = &n
+		}
+	}
+	if tcRaw, hasTC := fields["total_count"]; hasTC {
+		tcTrim := bytes.TrimSpace(tcRaw)
+		if len(tcTrim) > 0 && !bytes.Equal(tcTrim, []byte("null")) {
+			var n int
+			if err := json.Unmarshal(tcTrim, &n); err != nil {
+				return page, err
+			}
+			if n < 0 || n < len(page.Instances) {
+				return page, &APIError{Market: "vast", Status: 200, Detail: fmt.Sprintf("inventory page total_count %d is smaller than %d returned instances", n, len(page.Instances))}
+			}
+			page.TotalCount = &n
+		}
+	}
+	if lcRaw, hasLC := fields["label_counts"]; hasLC {
+		lcTrim := bytes.TrimSpace(lcRaw)
+		if len(lcTrim) > 0 && !bytes.Equal(lcTrim, []byte("null")) {
+			if lcTrim[0] != '{' {
+				return page, &APIError{Market: "vast", Status: 200, Detail: "label_counts field is not a JSON object"}
+			}
+			var counts map[string]int
+			if err := json.Unmarshal(lcTrim, &counts); err != nil {
+				return page, err
+			}
+			for lbl, n := range counts {
+				if n < 0 {
+					return page, &APIError{Market: "vast", Status: 200, Detail: fmt.Sprintf("invalid negative label_counts[%q]=%d", lbl, n)}
+				}
+			}
+			page.LabelCounts = counts
+		}
+	}
+	return page, nil
 }
 
 // decodeVastOffersPage validates a Vast.ai /api/v0/bundles/ response envelope and requires an
@@ -362,7 +419,7 @@ func (m *vastMarket) Rent(ctx context.Context, o Offer, l Launch) (*Rental, erro
 		}
 		return nil
 	}
-	status, err := m.a.do(ctx, "PUT", "/api/v0/asks/"+url.PathEscape(o.ID)+"/", body, &out)
+	status, err := m.a.doOnce(ctx, "PUT", "/api/v0/asks/"+url.PathEscape(o.ID)+"/", body, &out)
 	switch {
 	case err == nil && out.NewContract > 0 && (out.Success == nil || *out.Success):
 		return &Rental{Market: "vast", ID: strconv.FormatInt(out.NewContract, 10), Name: l.Name, Card: o.Card,
@@ -703,10 +760,19 @@ func vastInstanceRental(i vastInstance) Rental {
 	return r
 }
 
-func (m *vastMarket) Rentals(ctx context.Context) ([]Rental, error) {
-	var all []Rental
+// listVastInstances traverses all /api/v1/instances/ pages and verifies pagination completeness
+// (per-page count, distinct contract IDs vs reported total_count, and label_counts coverage)
+// before returning the inventory snapshot.
+func (m *vastMarket) listVastInstances(ctx context.Context) ([]vastInstance, error) {
+	var all []vastInstance
+	seenIDs := map[int64]bool{}
+	seenLabels := map[string]int{}
 	after := ""
 	seenTokens := map[string]bool{}
+	hasTotal := false
+	maxTotal := 0
+	lastTotal := 0
+	maxLabelCounts := map[string]int{}
 	for page := 0; page < 100; page++ {
 		q := url.Values{"limit": {"25"}}
 		if after != "" {
@@ -717,23 +783,69 @@ func (m *vastMarket) Rentals(ctx context.Context) ([]Rental, error) {
 		if _, err := m.a.do(ctx, "GET", "/api/v1/instances/?"+q.Encode(), nil, &raw); err != nil {
 			return nil, err
 		}
-		instances, nextToken, err := decodeVastInstancesPage(raw)
+		p, err := decodeVastInstancesPage(raw)
 		if err != nil {
 			return nil, err
 		}
-		for _, i := range instances {
-			all = append(all, vastInstanceRental(i))
+		if p.TotalCount != nil {
+			if !hasTotal || *p.TotalCount > maxTotal {
+				maxTotal = *p.TotalCount
+			}
+			hasTotal = true
+			lastTotal = *p.TotalCount
 		}
-		if nextToken == nil || *nextToken == "" {
+		for lbl, n := range p.LabelCounts {
+			if n > maxLabelCounts[lbl] {
+				maxLabelCounts[lbl] = n
+			}
+		}
+		newDistinctOnPage := 0
+		for _, i := range p.Instances {
+			if seenIDs[i.ID] {
+				continue
+			}
+			seenIDs[i.ID] = true
+			newDistinctOnPage++
+			all = append(all, i)
+			lbl := ""
+			if i.Label != nil {
+				lbl = *i.Label
+			}
+			seenLabels[lbl]++
+		}
+		if page > 0 && len(p.Instances) > 0 && newDistinctOnPage == 0 {
+			return nil, fmt.Errorf("Vast inventory page %d returned %d duplicate instances with 0 new contract IDs", page+1, len(p.Instances))
+		}
+		if p.NextToken == nil || *p.NextToken == "" {
+			if hasTotal && len(seenIDs) < maxTotal {
+				return nil, fmt.Errorf("Vast inventory incomplete: reported total_count=%d (last=%d) but returned %d distinct instances", maxTotal, lastTotal, len(seenIDs))
+			}
+			for lbl, want := range maxLabelCounts {
+				if want > 0 && seenLabels[lbl] < want {
+					return nil, fmt.Errorf("Vast inventory incomplete: label_counts reported %d for %q but returned %d distinct instances", want, lbl, seenLabels[lbl])
+				}
+			}
 			return all, nil
 		}
-		if seenTokens[*nextToken] || *nextToken == after {
-			return nil, fmt.Errorf("Vast inventory pagination repeated next_token %q", *nextToken)
+		if seenTokens[*p.NextToken] || *p.NextToken == after {
+			return nil, fmt.Errorf("Vast inventory pagination repeated next_token %q", *p.NextToken)
 		}
-		seenTokens[*nextToken] = true
-		after = *nextToken
+		seenTokens[*p.NextToken] = true
+		after = *p.NextToken
 	}
 	return all, fmt.Errorf("Vast listed more than 2,500 instances")
+}
+
+func (m *vastMarket) Rentals(ctx context.Context) ([]Rental, error) {
+	instances, err := m.listVastInstances(ctx)
+	if err != nil {
+		return nil, err
+	}
+	all := make([]Rental, 0, len(instances))
+	for _, i := range instances {
+		all = append(all, vastInstanceRental(i))
+	}
+	return all, nil
 }
 
 // Lookup verifies one Vast.ai instance directly by ID when a listing omits it.
@@ -849,9 +961,42 @@ func (m *vastMarket) End(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
+	confirmed := false
 	if len(bytes.TrimSpace(raw)) > 0 {
-		if _, err := validateVastEnvelope(raw); err != nil {
-			return err
+		fields, verr := validateVastEnvelope(raw)
+		if verr != nil {
+			return verr
+		}
+		if sRaw, ok := fields["success"]; ok {
+			var s bool
+			if json.Unmarshal(bytes.TrimSpace(sRaw), &s) == nil && s {
+				confirmed = true
+			}
+		}
+	}
+	if confirmed {
+		return nil
+	}
+	// HTTP 2xx DELETE without explicit {"success": true} (e.g. empty body or {}): verify by ID
+	// and inventory before treating the contract as deleted so a still-running machine is never
+	// prematurely retired.
+	fresh, exists, lerr := m.LookupOnce(ctx, id)
+	if lerr != nil {
+		return fmt.Errorf("Vast.ai DELETE %s returned HTTP %d without confirmation and lookup failed: %w", id, status, lerr)
+	}
+	if exists && fresh != nil {
+		if fresh.State == "gone" || fresh.State == "ended" {
+			return nil
+		}
+		return fmt.Errorf("Vast.ai DELETE %s returned HTTP %d without confirmation and instance is still %s", id, status, fresh.State)
+	}
+	rs, rerr := m.Rentals(ctx)
+	if rerr != nil {
+		return fmt.Errorf("Vast.ai DELETE %s returned HTTP %d without confirmation and inventory check failed: %w", id, status, rerr)
+	}
+	for _, r := range rs {
+		if r.ID == id && r.State != "gone" && r.State != "ended" {
+			return fmt.Errorf("Vast.ai DELETE %s returned HTTP %d without confirmation and instance is still listed as %s", id, status, r.State)
 		}
 	}
 	return nil
@@ -870,7 +1015,7 @@ func (m *vastMarket) Check(ctx context.Context) (Account, error) {
 	if _, err := m.a.do(ctx, "GET", "/api/v1/instances/?limit=1", nil, &instRaw); err != nil {
 		return Account{}, err
 	}
-	if _, _, err := decodeVastInstancesPage(instRaw); err != nil {
+	if _, err := decodeVastInstancesPage(instRaw); err != nil {
 		return Account{}, err
 	}
 	a := Account{Balance: u.Credit, Known: true}
@@ -1193,7 +1338,7 @@ func (m *vastMarket) RentExaminer(ctx context.Context, offerID string, l Examine
 		NewContract int64  `json:"new_contract"`
 		Msg         string `json:"msg"`
 	}
-	status, err := m.a.do(ctx, "PUT", "/api/v0/asks/"+url.PathEscape(offerID)+"/", body, &out)
+	status, err := m.a.doOnce(ctx, "PUT", "/api/v0/asks/"+url.PathEscape(offerID)+"/", body, &out)
 	switch {
 	case err == nil && out.NewContract > 0 && (out.Success == nil || *out.Success):
 		return strconv.FormatInt(out.NewContract, 10), nil
@@ -1232,70 +1377,50 @@ func (m *vastMarket) RentExaminer(ctx context.Context, offerID string, l Examine
 // ListExaminers lists every Vast.ai instance labelled as a stet-cloud ephemeral examiner,
 // including its mapped public IP and host port for container port 8000/tcp.
 func (m *vastMarket) ListExaminers(ctx context.Context) ([]ExaminerInstance, error) {
-	var all []ExaminerInstance
-	after := ""
-	seenTokens := map[string]bool{}
-	for page := 0; page < 100; page++ {
-		q := url.Values{"limit": {"25"}}
-		if after != "" {
-			q.Set("after_token", after)
-		}
-		var raw json.RawMessage
-		if _, err := m.a.do(ctx, "GET", "/api/v1/instances/?"+q.Encode(), nil, &raw); err != nil {
-			return nil, err
-		}
-		instances, nextToken, err := decodeVastInstancesPage(raw)
-		if err != nil {
-			return nil, err
-		}
-		for _, i := range instances {
-			label := ""
-			if i.Label != nil {
-				label = *i.Label
-			}
-			if !strings.HasPrefix(label, examinerLabelPrefix) {
-				continue
-			}
-			state, status := vastState(i)
-			hostPort := ""
-			for _, p := range i.Ports["8000/tcp"] {
-				if hp := strings.TrimSpace(p.HostPort); hp != "" {
-					hostPort = hp
-					break
-				}
-			}
-			var created time.Time
-			if i.StartDate > 0 {
-				created = time.Unix(int64(i.StartDate), 0)
-			}
-			price, basePrice, diskCost, partial := vastInstanceRate(i)
-			diskCost = vastStoppedDiskCost(state, i.DPHTotal, basePrice, diskCost)
-			diskCostUnknown := vastStoppedDiskCostUnknown(state, status, i, basePrice, diskCost)
-			transferDollars := examinerOfferTransferDollars(i.InetDownCost)
-			tr := vastInstanceTransferReading(i)
-			all = append(all, ExaminerInstance{
-				ID: strconv.FormatInt(i.ID, 10), Label: label, State: state, Status: status,
-				Stopped: state == "stopped", Offline: state == "stopped" && status == "offline",
-				PublicIP: strings.TrimSpace(i.PublicIPAddr), HostPort: hostPort,
-				Price: price, BasePrice: basePrice, DiskCost: diskCost, DiskCostUnknown: diskCostUnknown,
-				TransferDollars: transferDollars, TransferEstimated: transferDollars > 0,
-				ObservedTransferCost: tr.Effective, TransferObserved: tr.Observed,
-				ObservedTransferDown: tr.Down, TransferDownObserved: tr.DownObserved, TransferDownUnpriced: tr.DownUnpriced,
-				ObservedTransferUp: tr.Up, TransferUpObserved: tr.UpObserved, TransferUpUnpriced: tr.UpUnpriced,
-				ObservedTransferTotal: tr.Total, TransferTotalObserved: tr.TotalObserved, TransferTotalUnpriced: tr.TotalUnpriced,
-				PartialRate: partial, Created: created,
-			})
-		}
-		if nextToken == nil || *nextToken == "" {
-			return all, nil
-		}
-		if seenTokens[*nextToken] || *nextToken == after {
-			return nil, fmt.Errorf("Vast examiner inventory pagination repeated next_token %q", *nextToken)
-		}
-		seenTokens[*nextToken] = true
-		after = *nextToken
+	instances, err := m.listVastInstances(ctx)
+	if err != nil {
+		return nil, err
 	}
-	return all, fmt.Errorf("Vast listed more than 2,500 instances")
+	var all []ExaminerInstance
+	for _, i := range instances {
+		label := ""
+		if i.Label != nil {
+			label = *i.Label
+		}
+		if !strings.HasPrefix(label, examinerLabelPrefix) {
+			continue
+		}
+		state, status := vastState(i)
+		hostPort := ""
+		for _, p := range i.Ports["8000/tcp"] {
+			if hp := strings.TrimSpace(p.HostPort); hp != "" {
+				hostPort = hp
+				break
+			}
+		}
+		var created time.Time
+		if i.StartDate > 0 {
+			created = time.Unix(int64(i.StartDate), 0)
+		}
+		price, basePrice, diskCost, partial := vastInstanceRate(i)
+		diskCost = vastStoppedDiskCost(state, i.DPHTotal, basePrice, diskCost)
+		diskCostUnknown := vastStoppedDiskCostUnknown(state, status, i, basePrice, diskCost)
+		transferDollars := examinerOfferTransferDollars(i.InetDownCost)
+		tr := vastInstanceTransferReading(i)
+		all = append(all, ExaminerInstance{
+			ID: strconv.FormatInt(i.ID, 10), Label: label, State: state, Status: status,
+			Stopped: state == "stopped", Offline: state == "stopped" && status == "offline",
+			PublicIP: strings.TrimSpace(i.PublicIPAddr), HostPort: hostPort,
+			Price: price, BasePrice: basePrice, DiskCost: diskCost, DiskCostUnknown: diskCostUnknown,
+			TransferDollars: transferDollars, TransferEstimated: transferDollars > 0,
+			ObservedTransferCost: tr.Effective, TransferObserved: tr.Observed,
+			ObservedTransferDown: tr.Down, TransferDownObserved: tr.DownObserved, TransferDownUnpriced: tr.DownUnpriced,
+			ObservedTransferUp: tr.Up, TransferUpObserved: tr.UpObserved, TransferUpUnpriced: tr.UpUnpriced,
+			ObservedTransferTotal: tr.Total, TransferTotalObserved: tr.TotalObserved, TransferTotalUnpriced: tr.TotalUnpriced,
+			PartialRate: partial, Created: created,
+		})
+	}
+	return all, nil
 }
 
 // vastChargeMatchesDay reports whether a charge line item returned by a single-UTC-day

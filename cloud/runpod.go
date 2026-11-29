@@ -138,8 +138,18 @@ func (g *GPUType) price(cloud string) float64 {
 }
 
 // do makes one call. A 429 is waited out as RunPod asks; a read that fails on the way is
-// asked again. A create is not, here: see create.
+// asked again. A create is not, here: see create (which uses doOnce).
 func (r *RunPod) do(ctx context.Context, method, path string, body any, into any) (int, error) {
+	return r.doWithOpts(ctx, method, path, body, into, true)
+}
+
+// doOnce sends a single HTTP request without 429 Retry-After backoff or retry loops (used for
+// paid creates so a rate-limited create never sleeps and retries against stale admission state).
+func (r *RunPod) doOnce(ctx context.Context, method, path string, body any, into any) (int, error) {
+	return r.doWithOpts(ctx, method, path, body, into, false)
+}
+
+func (r *RunPod) doWithOpts(ctx context.Context, method, path string, body any, into any, retry bool) (int, error) {
 	var raw []byte
 	if body != nil {
 		var err error
@@ -172,7 +182,7 @@ func (r *RunPod) do(ctx context.Context, method, path string, body any, into any
 		}
 		resp, err := r.http.Do(req)
 		if err != nil {
-			if method == "GET" && attempt < 3 && ctx.Err() == nil {
+			if retry && method == "GET" && attempt < 3 && ctx.Err() == nil {
 				if err := r.sleep(ctx, time.Duration(attempt+1)*2*time.Second); err != nil {
 					return 0, err
 				}
@@ -189,13 +199,13 @@ func (r *RunPod) do(ctx context.Context, method, path string, body any, into any
 			return resp.StatusCode, err
 		}
 		switch {
-		case resp.StatusCode == 429 && attempt < 6:
+		case retry && resp.StatusCode == 429 && attempt < 6:
 			wait, _ := strconv.Atoi(resp.Header.Get("Retry-After"))
 			if err := r.sleep(ctx, time.Duration(max(wait, 2))*time.Second); err != nil {
 				return 0, err
 			}
 			continue
-		case resp.StatusCode >= 500 && method == "GET" && attempt < 3:
+		case retry && resp.StatusCode >= 500 && method == "GET" && attempt < 3:
 			if err := r.sleep(ctx, time.Duration(attempt+1)*3*time.Second); err != nil {
 				return 0, err
 			}
@@ -288,7 +298,7 @@ func (r *RunPod) pods(ctx context.Context) ([]Pod, error) {
 // for by its name before anything is said, skipping any pre-existing knownIDs.
 func (r *RunPod) create(ctx context.Context, spec NewPod, knownIDs map[string]bool) (*Pod, error) {
 	var pod Pod
-	status, err := r.do(ctx, "POST", "/pods", spec, &pod)
+	status, err := r.doOnce(ctx, "POST", "/pods", spec, &pod)
 	findCreated := func() *Pod {
 		pods, lerr := r.pods(ctx)
 		if lerr != nil {

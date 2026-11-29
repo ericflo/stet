@@ -53,8 +53,16 @@ const cloreEnvValue = 1536
 
 // do is a call to Clore, with its code read: anything but 0 is an error.
 func (m *cloreMarket) do(ctx context.Context, method, path string, body any, into func([]byte) error) error {
+	return m.doWithOpts(ctx, method, path, body, into, true)
+}
+
+func (m *cloreMarket) doOnce(ctx context.Context, method, path string, body any, into func([]byte) error) error {
+	return m.doWithOpts(ctx, method, path, body, into, false)
+}
+
+func (m *cloreMarket) doWithOpts(ctx context.Context, method, path string, body any, into func([]byte) error, retry bool) error {
 	var raw json.RawMessage
-	if _, err := m.a.do(ctx, method, path, body, &raw); err != nil {
+	if _, err := m.a.doWithOpts(ctx, method, path, nil, body, &raw, retry); err != nil {
 		return err
 	}
 	var c struct {
@@ -207,6 +215,24 @@ func splitEnv(env map[string]string, prefix, v string) []string {
 	return parts
 }
 
+// WaitBeforeRent paces consecutive Clore order creations before Fleet refreshes admission so
+// the 5-second inter-order delay never ages an already-approved admission snapshot. It reports
+// whether it waited so the caller can force a fresh post-wait admission read.
+func (m *cloreMarket) WaitBeforeRent(ctx context.Context) (bool, error) {
+	if m.lastOrder.IsZero() {
+		return false, nil
+	}
+	waited := false
+	if wait := 5*time.Second - time.Since(m.lastOrder); wait > 0 {
+		if err := m.sleep(ctx, wait); err != nil {
+			return false, err
+		}
+		waited = true
+	}
+	m.lastOrder = time.Time{}
+	return waited, nil
+}
+
 // Rent orders a server on demand, paid in USD-Blockchain, at the price it was offered at,
 // ended by Clore after cloreHours whatever becomes of the fleet. Clore does not say what order
 // it made: it is found among the account's by its server, made since it was asked for.
@@ -215,9 +241,11 @@ func (m *cloreMarket) Rent(ctx context.Context, o Offer, l Launch) (*Rental, err
 	if err != nil {
 		return nil, fmt.Errorf("%w: a Clore server's ID: %q", errRentRejected, o.ID)
 	}
-	if wait := 5*time.Second - time.Since(m.lastOrder); wait > 0 {
-		if err := m.sleep(ctx, wait); err != nil {
-			return nil, fmt.Errorf("%w: %w", errRentNotSent, err)
+	if !m.lastOrder.IsZero() {
+		if wait := 5*time.Second - time.Since(m.lastOrder); wait > 0 {
+			if err := m.sleep(ctx, wait); err != nil {
+				return nil, fmt.Errorf("%w: %w", errRentNotSent, err)
+			}
 		}
 	}
 	env, command := cloreScript(l.Script)
@@ -243,7 +271,7 @@ func (m *cloreMarket) Rent(ctx context.Context, o Offer, l Launch) (*Rental, err
 	}
 	asked := time.Now().Add(-time.Minute)
 	m.lastOrder = time.Now()
-	if err := m.do(ctx, "POST", "/create_order", body, nil); err != nil {
+	if err := m.doOnce(ctx, "POST", "/create_order", body, nil); err != nil {
 		if errors.Is(err, errRequestNotSent) {
 			return nil, fmt.Errorf("%w: %w", errRentNotSent, err)
 		}

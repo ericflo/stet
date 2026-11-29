@@ -133,7 +133,8 @@ type Rental struct {
 	Name                  string // the worker key's handle, where the market keeps a name; "" where it does not
 	Host                  string // provider host/server ID when reported (e.g. Clore order server ID `si`)
 	Card                  string
-	Price                 float64 // dollars an hour
+	Replicas              int     // active replica count for grouped providers (e.g. Salad); <=1 means 1 machine
+	Price                 float64 // dollars an hour (total across all active replicas)
 	BasePrice             float64 // compute-only hourly rate when reported alongside Price (e.g. Vast dph_base)
 	DiskCost              float64 // hourly storage rate when reported on the instance (e.g. Vast storage_cost * disk_space / 720)
 	DiskCostUnknown       bool    // true when a stopped instance has attached storage whose price was not reported (distinct from explicit $0)
@@ -541,10 +542,15 @@ func isProvenPreSendError(err error, gotConn, wroteAny, tlsStarted, tlsDone bool
 }
 
 // doOnce sends one HTTP request without retry or Retry-After backoff sleeps (for non-blocking
-// best-effort reads like dated billing reconciliation that must never stall teardown or hold
-// the fleet lock behind provider rate limits).
+// best-effort reads like dated billing reconciliation and for paid create calls that must never
+// sleep and retry behind a stale admission check).
 func (a *api) doOnce(ctx context.Context, method, path string, body any, into any) (int, error) {
 	return a.doWithOpts(ctx, method, path, nil, body, into, false)
+}
+
+// doWithOnce is doOnce with extra request headers (e.g. Idempotency-Key on Lium paid creates).
+func (a *api) doWithOnce(ctx context.Context, method, path string, headers map[string]string, body any, into any) (int, error) {
+	return a.doWithOpts(ctx, method, path, headers, body, into, false)
 }
 
 // doWith is do, with more headers.

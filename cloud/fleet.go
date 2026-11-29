@@ -113,6 +113,8 @@ type Fleet struct {
 	rentalsSyncedAt     map[string]time.Time
 	lastMarketRentals   map[string][]Rental
 	ledgerDirty         bool
+	ledgerMu            sync.Mutex
+	unflushedLedger     *ledger
 	// sayMu serializes writes to f.out and concurrent appends/transitions on f.cur.Said from
 	// background examiner probe/proxy goroutines.
 	sayMu sync.Mutex
@@ -321,6 +323,7 @@ type podRecord struct {
 	Report                time.Time                    `json:"report,omitzero"`
 	Handle                string                       `json:"handle"`
 	GPU                   string                       `json:"gpu"`
+	Replicas              int                          `json:"replicas,omitempty"` // active replica count for grouped providers (e.g. Salad); <=1 means 1
 	Cloud                 string                       `json:"cloud"`
 	PendingID             string                       `json:"pending_id,omitempty"` // original pendingRent.ID when adopted/ended from l.Pending
 	Cost                  float64                      `json:"cost"`
@@ -1948,17 +1951,303 @@ type ledger struct {
 	Examiners        map[string]*ExaminerInstance            `json:"examiners,omitempty"`         // owned Vast.ai examiner instances observed outside examiner.json, verified via Lookup before dropping
 }
 
+func clonePodRecord(r *podRecord) *podRecord {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	cp.TransferCharges = cloneTransferCharges(r.TransferCharges)
+	cp.DatedTransfer = cloneDatedTransfer(r.DatedTransfer)
+	cp.Segments = cloneBillingSegments(r.Segments)
+	return &cp
+}
+
+func podLatestBillingTime(r *podRecord) time.Time {
+	if r == nil {
+		return time.Time{}
+	}
+	best := r.Alive
+	for _, t := range []time.Time{r.StoppedAt, r.StoppedSeen, r.ResumeAt, r.End} {
+		if t.After(best) {
+			best = t
+		}
+	}
+	for _, seg := range r.Segments {
+		if seg.End.After(best) {
+			best = seg.End
+		}
+	}
+	return best
+}
+
+// mergePodRecordMonotonic folds higher-water-mark rates, transfer charges, replica counts, and
+// newer billing segments from src into dst so a failed fleet.json write followed by a reload or
+// write of an older snapshot can never drop previously observed spend.
+func mergePodRecordMonotonic(dst, src *podRecord, now time.Time) {
+	if dst == nil || src == nil {
+		return
+	}
+	srcLatest := podLatestBillingTime(src)
+	dstLatest := podLatestBillingTime(dst)
+	if !src.Start.IsZero() && (dst.Start.IsZero() || src.Start.Before(dst.Start)) {
+		dst.Start = src.Start
+	}
+	if dst.Host == "" && src.Host != "" {
+		dst.Host = src.Host
+	}
+	if dst.GPU == "" && src.GPU != "" {
+		dst.GPU = src.GPU
+	}
+	if dst.PendingID == "" && src.PendingID != "" {
+		dst.PendingID = src.PendingID
+	}
+	if src.Asked {
+		dst.Asked = true
+	}
+	if dst.Refused == "" && src.Refused != "" {
+		dst.Refused = src.Refused
+	}
+	srcReplicas := max(1, src.Replicas)
+	dstReplicas := max(1, dst.Replicas)
+	replicasRaised := srcReplicas > dstReplicas
+	if src.Replicas > dst.Replicas {
+		dst.Replicas = src.Replicas
+	}
+	costRaised := false
+	if validRate(src.Cost) {
+		if !validRate(dst.Cost) || src.Cost > dst.Cost+1e-9 {
+			dst.Cost = src.Cost
+			costRaised = true
+		}
+		if !src.PartialCost && src.Cost >= dst.Cost-1e-9 && srcReplicas >= dstReplicas {
+			dst.PartialCost = false
+		}
+	}
+	if src.PartialCost && (costRaised || replicasRaised) {
+		dst.PartialCost = true
+	}
+	if nonNegFinite(src.DiskCost) && src.DiskCost > dst.DiskCost+1e-9 {
+		dst.DiskCost = src.DiskCost
+		dst.DiskCostUnknown = false
+	} else if !validRate(dst.DiskCost) && !dst.Offline && src.DiskCostUnknown && (dstLatest.IsZero() || !dstLatest.After(srcLatest)) {
+		dst.DiskCostUnknown = true
+	}
+	if nonNegFinite(src.TransferCost) && src.TransferCost > dst.TransferCost+1e-9 {
+		dst.TransferCost = src.TransferCost
+	}
+	if nonNegFinite(src.FixedCost) && src.FixedCost > dst.FixedCost+1e-9 {
+		dst.FixedCost = src.FixedCost
+		dst.FixedCostEstimated = src.FixedCostEstimated
+	} else if src.FixedCostEstimated {
+		dst.FixedCostEstimated = true
+	}
+	if src.Terminating {
+		dst.Terminating = true
+	}
+	ts := dst.transferState()
+	state := "running"
+	if src.Stopped {
+		state = "stopped"
+	}
+	if ts.mergeState(src.transferState(), dst.FixedCostEstimated, state, dst.Start, now) {
+		dst.setTransferState(ts)
+	}
+	if !srcLatest.IsZero() && (dstLatest.IsZero() || srcLatest.After(dstLatest) || (srcLatest.Equal(dstLatest) && len(src.Segments) > len(dst.Segments))) {
+		dst.Alive = src.Alive
+		dst.Stopped = src.Stopped
+		dst.Offline = src.Offline
+		dst.StoppedAt = src.StoppedAt
+		dst.StoppedSeen = src.StoppedSeen
+		dst.ResumeAt = src.ResumeAt
+		dst.Segments = cloneBillingSegments(src.Segments)
+		dst.DiskCostUnknown = !validRate(dst.DiskCost) && !dst.Offline && src.DiskCostUnknown
+	}
+}
+
+func mergeUnflushedLedger(dst, src *ledger, spentSum *spentSummary, allowInsert bool, now time.Time) {
+	if dst == nil || src == nil {
+		return
+	}
+	if dst.Pods == nil {
+		dst.Pods = map[string]*podRecord{}
+	}
+	for key, sp := range src.Pods {
+		if sp == nil {
+			continue
+		}
+		if spentSum != nil && (spentSum.hasContract(sp.market(), sp.ID) || (sp.PendingID != "" && spentSum.byPendingID[sp.PendingID])) {
+			if sp.PendingID != "" {
+				delete(dst.Pending, sp.PendingID)
+			}
+			continue
+		}
+		if dp := dst.Pods[key]; dp != nil {
+			mergePodRecordMonotonic(dp, sp, now)
+			if sp.PendingID != "" {
+				delete(dst.Pending, sp.PendingID)
+			}
+		} else if allowInsert {
+			dst.Pods[key] = clonePodRecord(sp)
+			if sp.PendingID != "" {
+				delete(dst.Pending, sp.PendingID)
+			}
+		}
+	}
+	for market, ok := range src.BillingSupported {
+		if !ok || market == "" {
+			continue
+		}
+		if dst.BillingSupported == nil {
+			dst.BillingSupported = map[string]bool{}
+		}
+		dst.BillingSupported[market] = true
+	}
+	for ck, days := range src.DatedCharges {
+		if len(days) == 0 {
+			continue
+		}
+		if dst.DatedCharges == nil {
+			dst.DatedCharges = map[string]map[string]dayTransferCharge{}
+		}
+		if dst.DatedCharges[ck] == nil {
+			dst.DatedCharges[ck] = map[string]dayTransferCharge{}
+		}
+		for dk, dv := range days {
+			cur := dst.DatedCharges[ck][dk]
+			if nonNegFinite(dv.Down) && dv.Down > cur.Down {
+				cur.Down = dv.Down
+			}
+			if nonNegFinite(dv.Up) && dv.Up > cur.Up {
+				cur.Up = dv.Up
+			}
+			dst.DatedCharges[ck][dk] = cur
+		}
+	}
+	for lbl, id := range src.ExaminerLabels {
+		if lbl == "" || id == "" {
+			continue
+		}
+		if dst.ExaminerLabels == nil {
+			dst.ExaminerLabels = map[string]string{}
+		}
+		if dst.ExaminerLabels[lbl] == "" {
+			dst.ExaminerLabels[lbl] = id
+		}
+	}
+	for id, ex := range src.Examiners {
+		if id == "" || ex == nil {
+			continue
+		}
+		if spentSum != nil && (spentSum.hasContract("vast", id) || spentSum.byExaminerID[id]) {
+			continue
+		}
+		if dst.Examiners == nil {
+			dst.Examiners = map[string]*ExaminerInstance{}
+		}
+		if cur := dst.Examiners[id]; cur != nil {
+			merged := mergeExaminerInstance(*cur, *ex)
+			dst.Examiners[id] = &merged
+		} else if allowInsert {
+			cp := cloneExaminerInstance(*ex)
+			dst.Examiners[id] = &cp
+		}
+	}
+}
+
+func keepAbsentUnflushed(unflushed, written *ledger) *ledger {
+	if unflushed == nil {
+		return nil
+	}
+	var rem *ledger
+	ensure := func() {
+		if rem == nil {
+			rem = &ledger{Pods: map[string]*podRecord{}, Pending: map[string]*pendingRent{}}
+		}
+	}
+	for key, sp := range unflushed.Pods {
+		if sp == nil || (written != nil && written.Pods[key] != nil) {
+			continue
+		}
+		ensure()
+		rem.Pods[key] = clonePodRecord(sp)
+	}
+	for id, ex := range unflushed.Examiners {
+		if id == "" || ex == nil || (written != nil && written.Examiners[id] != nil) {
+			continue
+		}
+		ensure()
+		if rem.Examiners == nil {
+			rem.Examiners = map[string]*ExaminerInstance{}
+		}
+		cp := cloneExaminerInstance(*ex)
+		rem.Examiners[id] = &cp
+	}
+	return rem
+}
+
+func (f *Fleet) isLedgerDirty() bool {
+	f.ledgerMu.Lock()
+	defer f.ledgerMu.Unlock()
+	return f.ledgerDirty
+}
+
+func (f *Fleet) markLedgerDirty() {
+	f.ledgerMu.Lock()
+	f.ledgerDirty = true
+	f.ledgerMu.Unlock()
+}
+
+func (f *Fleet) pruneUnflushedPod(key, pendingID string) {
+	f.ledgerMu.Lock()
+	defer f.ledgerMu.Unlock()
+	if f.unflushedLedger == nil {
+		return
+	}
+	if key != "" {
+		delete(f.unflushedLedger.Pods, key)
+	}
+	if pendingID != "" {
+		delete(f.unflushedLedger.Pending, pendingID)
+	}
+}
+
+func (f *Fleet) pruneUnflushedExaminer(id string) {
+	if id == "" {
+		return
+	}
+	f.ledgerMu.Lock()
+	defer f.ledgerMu.Unlock()
+	if f.unflushedLedger == nil {
+		return
+	}
+	delete(f.unflushedLedger.Examiners, id)
+}
+
+func (f *Fleet) retainFailedLedger(l *ledger) {
+	if l == nil {
+		return
+	}
+	spentSum, _ := f.readSpentSummary()
+	now := f.now()
+	f.ledgerMu.Lock()
+	defer f.ledgerMu.Unlock()
+	f.ledgerDirty = true
+	if f.unflushedLedger == nil {
+		f.unflushedLedger = &ledger{Pods: map[string]*podRecord{}, Pending: map[string]*pendingRent{}}
+	}
+	mergeUnflushedLedger(f.unflushedLedger, l, spentSum, true, now)
+}
+
 func (f *Fleet) readLedger() (*ledger, error) {
 	l := &ledger{Pods: map[string]*podRecord{}, Pending: map[string]*pendingRent{}}
 	raw, err := os.ReadFile(filepath.Join(f.o.Home, "fleet.json"))
-	if errors.Is(err, os.ErrNotExist) {
-		return l, nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	if err := json.Unmarshal(raw, l); err != nil {
-		return nil, fmt.Errorf("fleet.json: %w", err)
+	if err == nil {
+		if err := json.Unmarshal(raw, l); err != nil {
+			return nil, fmt.Errorf("fleet.json: %w", err)
+		}
 	}
 	if l.Pods == nil {
 		l.Pods = map[string]*podRecord{}
@@ -1966,22 +2255,78 @@ func (f *Fleet) readLedger() (*ledger, error) {
 	if l.Pending == nil {
 		l.Pending = map[string]*pendingRent{}
 	}
+	f.ledgerMu.Lock()
+	hasUnflushed := f.unflushedLedger != nil
+	f.ledgerMu.Unlock()
+	if hasUnflushed {
+		spentSum, serr := f.readSpentSummary()
+		allowInsert := serr == nil && spentSum != nil
+		now := f.now()
+		f.ledgerMu.Lock()
+		if f.unflushedLedger != nil {
+			mergeUnflushedLedger(l, f.unflushedLedger, spentSum, allowInsert, now)
+			f.ledgerDirty = true
+		}
+		f.ledgerMu.Unlock()
+	}
 	return l, nil
 }
 
 func (f *Fleet) writeLedger(l *ledger) error {
+	var unverified *ledger
+	f.ledgerMu.Lock()
+	hasUnflushed := f.unflushedLedger != nil
+	f.ledgerMu.Unlock()
+	if hasUnflushed {
+		spentSum, serr := f.readSpentSummary()
+		allowInsert := serr == nil && spentSum != nil
+		now := f.now()
+		f.ledgerMu.Lock()
+		if f.unflushedLedger != nil {
+			mergeUnflushedLedger(l, f.unflushedLedger, spentSum, allowInsert, now)
+			if !allowInsert {
+				unverified = keepAbsentUnflushed(f.unflushedLedger, l)
+			}
+		}
+		f.ledgerMu.Unlock()
+	}
 	raw, err := json.MarshalIndent(l, "", " ")
 	if err != nil {
+		f.retainFailedLedger(l)
 		return err
 	}
 	path := filepath.Join(f.o.Home, "fleet.json")
 	if err := os.WriteFile(path+".tmp", raw, 0o600); err != nil {
+		f.retainFailedLedger(l)
 		return err
 	}
 	if err := os.Rename(path+".tmp", path); err != nil {
+		f.retainFailedLedger(l)
 		return err
 	}
-	f.ledgerDirty = false
+	f.ledgerMu.Lock()
+	if unverified != nil {
+		if f.unflushedLedger == nil {
+			unverified = nil
+		} else {
+			for key := range unverified.Pods {
+				if f.unflushedLedger.Pods[key] == nil {
+					delete(unverified.Pods, key)
+				}
+			}
+			for id := range unverified.Examiners {
+				if f.unflushedLedger.Examiners[id] == nil {
+					delete(unverified.Examiners, id)
+				}
+			}
+			if len(unverified.Pods) == 0 && len(unverified.Examiners) == 0 {
+				unverified = nil
+			}
+		}
+	}
+	f.unflushedLedger = unverified
+	f.ledgerDirty = unverified != nil
+	f.ledgerMu.Unlock()
 	return nil
 }
 
@@ -2251,6 +2596,19 @@ func reconcileRentalRateAt(r *podRecord, p *Rental, now time.Time) bool {
 		p.TransferTotalObserved = r.TransferTotalObserved
 	}
 	missingTransfer := max(0, r.TransferCost-origTransfer)
+	prevReplicas := r.Replicas
+	oldEffReplicas := max(1, r.Replicas)
+	newEffReplicas := max(1, p.Replicas)
+	if p.live() {
+		wantReplicas := 0
+		if p.Replicas > 1 {
+			wantReplicas = p.Replicas
+		}
+		r.Replicas = wantReplicas
+	}
+	if r.Replicas != prevReplicas {
+		changed = true
+	}
 	prevCost, prevPartial := r.Cost, r.PartialCost
 	switch {
 	case validRate(p.Price) && !p.PartialRate:
@@ -2269,15 +2627,21 @@ func reconcileRentalRateAt(r *podRecord, p *Rental, now time.Time) bool {
 		p.PartialRate = r.PartialCost
 	case validRate(p.Price) && p.PartialRate:
 		reconstructed := p.Price + missingDisk + missingTransfer
-		if !r.PartialCost && validRate(r.Cost) {
+		if !r.PartialCost && validRate(r.Cost) && newEffReplicas <= oldEffReplicas && reconstructed <= r.Cost+1e-9 {
 			eff := max(r.Cost, reconstructed)
 			r.Cost = eff
 			p.Price = eff
 			p.PartialRate = false
 		} else {
 			eff := reconstructed
-			if validRate(r.Cost) && r.Cost > eff {
-				eff = r.Cost
+			if validRate(r.Cost) {
+				scaledPrev := r.Cost
+				if p.live() && newEffReplicas > oldEffReplicas {
+					scaledPrev = r.Cost * float64(newEffReplicas) / float64(oldEffReplicas)
+				}
+				if scaledPrev > eff {
+					eff = scaledPrev
+				}
 			}
 			r.Cost = eff
 			r.PartialCost = true
@@ -2286,6 +2650,10 @@ func reconcileRentalRateAt(r *podRecord, p *Rental, now time.Time) bool {
 		}
 	default:
 		if validRate(r.Cost) {
+			if p.live() && newEffReplicas > oldEffReplicas {
+				r.Cost = r.Cost * float64(newEffReplicas) / float64(oldEffReplicas)
+				r.PartialCost = true
+			}
 			p.Price = r.Cost
 			p.PartialRate = r.PartialCost
 		} else {
@@ -2333,6 +2701,9 @@ func betterRental(prev, cur *Rental) bool {
 			return validRate(cur.DiskCost)
 		}
 	}
+	if prev.live() && cur.live() && prev.replicaCount() != cur.replicaCount() {
+		return cur.replicaCount() > prev.replicaCount()
+	}
 	prevFull := validRate(prev.Price) && !prev.PartialRate
 	curFull := validRate(cur.Price) && !cur.PartialRate
 	if !prevFull && curFull {
@@ -2359,8 +2730,13 @@ func (f *Fleet) noteWith(ctx context.Context, l *ledger, rentals []Rental, answe
 
 func (f *Fleet) noteWithOptions(ctx context.Context, l *ledger, rentals []Rental, answered map[string]bool, syncBilling, syncExaminers bool) ([]Rental, error) {
 	now := f.now()
+	var workersChanged bool
 	var err error
-	if rentals, _, err = f.reconcileWorkerRentals(ctx, l, rentals, answered, now); err != nil {
+	if rentals, workersChanged, err = f.reconcileWorkerRentals(ctx, l, rentals, answered, now); err != nil {
+		if (workersChanged || f.isLedgerDirty()) && !f.o.DryRun {
+			f.markLedgerDirty()
+			_ = f.writeLedger(l)
+		}
 		return rentals, err
 	}
 	for mName, ok := range answered {
@@ -2373,6 +2749,10 @@ func (f *Fleet) noteWithOptions(ctx context.Context, l *ledger, rentals []Rental
 	}
 	if syncExaminers {
 		if _, err := f.recordListedExaminers(ctx, l, rentals, answered, now); err != nil {
+			if (workersChanged || f.isLedgerDirty()) && !f.o.DryRun {
+				f.markLedgerDirty()
+				_ = f.writeLedger(l)
+			}
 			return rentals, err
 		}
 	}
@@ -2403,9 +2783,12 @@ func (f *Fleet) reconcileWorkerRentals(ctx context.Context, l *ledger, rentals [
 		return rentals, false, err
 	}
 	changed := false
+	var firstErr error
 	// 1. Adopt any unresolved pending worker creates that now have a single unambiguous match
 	//    in an answered listing; leave genuinely ambiguous matches pending. Drop any pending
 	//    create already retired to spent.jsonl before a prior failed ledger write.
+	pendingClaimKeys := map[string]bool{}
+	pendingHandles := map[string]bool{}
 	if len(l.Pending) > 0 {
 		for id := range l.Pending {
 			if spentSum.byPendingID[id] {
@@ -2494,8 +2877,12 @@ func (f *Fleet) reconcileWorkerRentals(ctx context.Context, l *ledger, rentals [
 				l.Pods[key] = rec
 				if rerr := f.retire(l, key, endAt); rerr != nil {
 					delete(l.Pods, key)
-					return rentals, changed, rerr
+					if firstErr == nil {
+						firstErr = rerr
+					}
+					continue
 				}
+				spentSum.addRecord(*rec)
 				delete(l.Pending, id)
 				changed = true
 				f.event(p, pr.Handle, "gone", rec.Why)
@@ -2528,6 +2915,19 @@ func (f *Fleet) reconcileWorkerRentals(ctx context.Context, l *ledger, rentals [
 			changed = true
 			f.event(p, pr.Handle, "rented", "adopted after uncertain create")
 			f.say("adopted pending worker %s on %s (machine %s)", pr.Handle, marketTitle(p.Market), p.ID)
+		}
+		for id, pr := range l.Pending {
+			if pr == nil {
+				continue
+			}
+			if pr.Handle != "" {
+				pendingHandles[pr.Market+"\x00"+pr.Handle] = true
+			}
+			for _, cand := range matchesByID[id] {
+				if cand != nil {
+					pendingClaimKeys[ledgerKey(cand.Market, cand.ID)] = true
+				}
+			}
 		}
 	}
 
@@ -2568,6 +2968,63 @@ func (f *Fleet) reconcileWorkerRentals(ctx context.Context, l *ledger, rentals [
 		if !knownHandles[h] {
 			continue
 		}
+		if p.State == "gone" || p.State == "ended" {
+			// Managed worker first discovered already destroyed/ended (e.g. restored home or rented
+			// by another controller sharing the same worker keys): retire it once into spent.jsonl
+			// so provider-dated invoices (and any reported transfer/compute) are attributed to this
+			// fleet exactly once without occupying a live slot. Never retire if a live/stopped/unknown
+			// duplicate exists in rentals or if an unresolved pending reservation claims this contract/handle.
+			if p.ID == "" || p.ID == "dry-run" {
+				continue
+			}
+			key := ledgerKey(p.Market, p.ID)
+			if best := listed[key]; best != nil && best.State != "gone" && best.State != "ended" {
+				continue
+			}
+			if pendingClaimKeys[key] || pendingHandles[p.Market+"\x00"+h] {
+				continue
+			}
+			if l.Pods[key] != nil || spentSum.hasContract(p.Market, p.ID) {
+				continue
+			}
+			if best := listed[key]; best != nil {
+				p = best
+			}
+			cost := 0.0
+			if validRate(p.Price) {
+				cost = p.Price
+			}
+			start := p.Created
+			if start.IsZero() || start.After(now) {
+				start = now
+			}
+			statusWord := strings.ToLower(p.Status)
+			if statusWord == "" {
+				statusWord = p.State
+			}
+			rec := &podRecord{
+				ID: p.ID, Market: p.Market, Handle: h, Host: p.Host, GPU: p.Card,
+				Cost: cost, DiskCost: max(0, p.DiskCost), DiskCostUnknown: p.DiskCostUnknown,
+				FixedCost: max(0, p.FixedCost), FixedCostEstimated: p.FixedCostEstimated,
+				PartialCost: p.PartialRate || !validRate(cost),
+				Start:       start, Alive: now, Tracked: true, Gone: true,
+				Why: "its market already has it " + statusWord,
+			}
+			reconcileRentalRateAt(rec, p, now)
+			endAt := resolveStopTime(start, now, p.EndedAt)
+			l.Pods[key] = rec
+			if rerr := f.retire(l, key, endAt); rerr != nil {
+				delete(l.Pods, key)
+				if firstErr == nil {
+					firstErr = rerr
+				}
+				continue
+			}
+			spentSum.addRecord(*rec)
+			changed = true
+			f.event(p, h, "gone", rec.Why)
+			continue
+		}
 		if !p.live() && p.State != "stopped" {
 			continue
 		}
@@ -2591,7 +3048,11 @@ func (f *Fleet) reconcileWorkerRentals(ctx context.Context, l *ledger, rentals [
 				stoppedAt = resolveStopTime(start, now, p.StoppedAt)
 				stoppedSeen = now
 			}
-			r = &podRecord{ID: p.ID, Market: p.Market, Handle: h, Host: p.Host, GPU: p.Card,
+			replicas := 0
+			if p.live() && p.Replicas > 1 {
+				replicas = p.Replicas
+			}
+			r = &podRecord{ID: p.ID, Market: p.Market, Handle: h, Host: p.Host, GPU: p.Card, Replicas: replicas,
 				Cost: cost, DiskCost: max(0, p.DiskCost), DiskCostUnknown: p.DiskCostUnknown,
 				FixedCost: max(0, p.FixedCost), FixedCostEstimated: p.FixedCostEstimated,
 				PartialCost: p.PartialRate || p.State == "stopped",
@@ -2614,6 +3075,7 @@ func (f *Fleet) reconcileWorkerRentals(ctx context.Context, l *ledger, rentals [
 		}
 	}
 	retireGone := func(key string, r *podRecord, p *Rental) error {
+		orig := clonePodRecord(r)
 		if p == nil {
 			// If an instance vanished from provider listings without a terminal billing payload,
 			// do not let an earlier zero-transfer snapshot erase the pre-launch estimate.
@@ -2640,7 +3102,6 @@ func (f *Fleet) reconcileWorkerRentals(ctx context.Context, l *ledger, rentals [
 			why = "taken away before it asked for work: " + why
 		}
 		r.Why = why
-		f.event(&gone, r.Handle, "gone", why)
 		minEnd := r.currentRunStart()
 		if !r.Alive.IsZero() && (minEnd.IsZero() || r.Alive.After(minEnd)) {
 			minEnd = r.Alive
@@ -2666,7 +3127,15 @@ func (f *Fleet) reconcileWorkerRentals(ctx context.Context, l *ledger, rentals [
 		if r.Stopped && !trustedEnd {
 			r.markLiveAt(endAt, time.Time{})
 		}
-		return f.retire(l, key, endAt)
+		if err := f.retire(l, key, endAt); err != nil {
+			*r = *orig
+			return err
+		}
+		f.event(&gone, r.Handle, "gone", why)
+		recCopy := *r
+		recCopy.End = endAt
+		spentSum.addRecord(recCopy)
+		return nil
 	}
 	keys := make([]string, 0, len(l.Pods))
 	for key := range l.Pods {
@@ -2725,7 +3194,10 @@ func (f *Fleet) reconcileWorkerRentals(ctx context.Context, l *ledger, rentals [
 				continue
 			}
 			if err := retireGone(key, r, p); err != nil {
-				return rentals, changed, err
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
 			}
 			changed = true
 			continue
@@ -2747,7 +3219,10 @@ func (f *Fleet) reconcileWorkerRentals(ctx context.Context, l *ledger, rentals [
 			switch {
 			case lerr == nil && !exists:
 				if err := retireGone(key, r, nil); err != nil {
-					return rentals, changed, err
+					if firstErr == nil {
+						firstErr = err
+					}
+					continue
 				}
 				changed = true
 			case lerr == nil && exists && fresh != nil && fresh.live():
@@ -2785,7 +3260,10 @@ func (f *Fleet) reconcileWorkerRentals(ctx context.Context, l *ledger, rentals [
 					extra = append(extra, *fresh)
 				} else {
 					if err := retireGone(key, r, fresh); err != nil {
-						return rentals, changed, err
+						if firstErr == nil {
+							firstErr = err
+						}
+						continue
 					}
 					changed = true
 				}
@@ -2799,7 +3277,7 @@ func (f *Fleet) reconcileWorkerRentals(ctx context.Context, l *ledger, rentals [
 	if len(extra) > 0 {
 		rentals = append(rentals, extra...)
 	}
-	return rentals, changed, nil
+	return rentals, changed, firstErr
 }
 
 func (f *Fleet) examinerOwnerIDErr() (string, error) {
@@ -3243,6 +3721,7 @@ func (f *Fleet) recordListedExaminers(ctx context.Context, l *ledger, rentals []
 		}
 		if !f.o.DryRun {
 			if err := appendExaminerSpend(f.spentLog(), rec); err == nil {
+				f.pruneUnflushedExaminer(prev.ID)
 				return true, ExaminerInstance{}
 			}
 		}
@@ -4181,7 +4660,7 @@ func (f *Fleet) refreshStaleDatedCharges(ctx context.Context, l *ledger, _ map[s
 				f.vastRentalsSyncedAt = time.Time{}
 			}
 			if labelsChanged || workersChanged {
-				f.ledgerDirty = true
+				f.markLedgerDirty()
 				if !f.o.DryRun {
 					_ = f.writeLedger(l)
 				}
@@ -4293,14 +4772,14 @@ func (f *Fleet) refreshStaleDatedCharges(ctx context.Context, l *ledger, _ map[s
 			stale[m.Name()] = true
 		}
 	}
-	ledgerDirty := labelsChanged || f.ledgerDirty
+	ledgerDirty := labelsChanged || f.isLedgerDirty()
 	if len(stale) > 0 {
 		if f.syncDatedCharges(ctx, l, stale, now) {
 			ledgerDirty = true
 		}
 	}
 	if ledgerDirty && !f.o.DryRun {
-		f.ledgerDirty = true
+		f.markLedgerDirty()
 		if err := f.writeLedger(l); err != nil {
 			return fmt.Errorf("saving fleet ledger: %w", err)
 		}
@@ -4633,6 +5112,7 @@ func (f *Fleet) retire(l *ledger, key string, end time.Time) error {
 	}
 	r.End = end
 	delete(l.Pods, key)
+	f.pruneUnflushedPod(key, r.PendingID)
 	return nil
 }
 
@@ -4766,11 +5246,25 @@ func (v *View) unknownRateSummary() string {
 	return strings.Join(labels, ", ")
 }
 
+func (r *Rental) replicaCount() int {
+	if r == nil {
+		return 0
+	}
+	if r.Replicas > 1 {
+		return r.Replicas
+	}
+	return 1
+}
+
 func (v *View) liveWorkerCount() int {
 	if v == nil {
 		return 0
 	}
-	return len(v.LiveRentals) + len(v.PendingRents)
+	n := len(v.PendingRents)
+	for _, r := range v.LiveRentals {
+		n += r.replicaCount()
+	}
+	return n
 }
 
 func (v *View) totalLiveCount() int {
@@ -4790,15 +5284,26 @@ func (v *View) liveWorkerHourly() float64 {
 // extraWorkerLiveCount is the number of live worker contracts or pending reservations beyond
 // each Worker's single primary slot (e.g. duplicate live contracts sharing one handle, multiple
 // pending creates on one handle, or live contracts whose key was revoked).
+func (w *Worker) liveSlots() int {
+	if w == nil {
+		return 0
+	}
+	if w.Rental != nil && (w.Rental.live() || w.Rental.Unconfirmed) {
+		return w.Rental.replicaCount()
+	}
+	if w.Rental == nil && w.Pending != nil {
+		return 1
+	}
+	return 0
+}
+
 func (v *View) extraWorkerLiveCount() int {
 	if v == nil {
 		return 0
 	}
 	primary := 0
 	for _, w := range v.Workers {
-		if (w.Rental != nil && (w.Rental.live() || w.Rental.Unconfirmed)) || (w.Rental == nil && w.Pending != nil) {
-			primary++
-		}
+		primary += w.liveSlots()
 	}
 	return max(0, v.liveWorkerCount()-primary)
 }
@@ -5047,7 +5552,7 @@ func recordedRental(r *podRecord, status string) Rental {
 		cost = 0
 	}
 	return Rental{
-		Market: r.market(), ID: r.ID, Name: r.Handle, Host: r.Host, Card: r.GPU,
+		Market: r.market(), ID: r.ID, Name: r.Handle, Host: r.Host, Card: r.GPU, Replicas: r.Replicas,
 		Price: cost, DiskCost: r.DiskCost, DiskCostUnknown: r.DiskCostUnknown, TransferCost: r.TransferCost,
 		FixedCost: r.FixedCost, FixedCostEstimated: r.FixedCostEstimated,
 		ObservedTransferCost: r.ObservedTransferCost, TransferObserved: r.TransferObserved,
@@ -6597,6 +7102,17 @@ func (f *Fleet) rent(ctx context.Context, v *View, k *Key, gpus []Offer, site st
 		if plan.report != nil {
 			plannedReport = plan.report(c)
 		}
+		if pacer, ok := m.(interface {
+			WaitBeforeRent(context.Context) (bool, error)
+		}); ok {
+			waited, err := pacer.WaitBeforeRent(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if waited && f.rentalsSyncedAt != nil {
+				delete(f.rentalsSyncedAt, c.Market)
+			}
+		}
 		today, err = f.refreshAdmission(ctx, v)
 		if err != nil {
 			var bcErr *billingCoverageError
@@ -6821,8 +7337,16 @@ func cheapest(gpus []Offer) float64 {
 	return low
 }
 
-// end ends machines and says why.
+// end ends machines and says why. Provider DELETE errors are logged and retried on the next tick
+// while persistence errors are returned; interactive commands (e.g. `down`) use endWithResults so
+// failed requested shutdowns return a non-zero error to the caller.
 func (f *Fleet) end(ctx context.Context, v *View, endings []Ending) error {
+	_, writeErr := f.endWithResults(ctx, v, endings)
+	return writeErr
+}
+
+func (f *Fleet) endWithResults(ctx context.Context, v *View, endings []Ending) (endErr, writeErr error) {
+	var retireErr error
 	for _, e := range endings {
 		r := e.Rental
 		if r == nil && e.Worker != nil {
@@ -6845,6 +7369,7 @@ func (f *Fleet) end(ctx context.Context, v *View, endings []Ending) error {
 		m := f.market(r.Market)
 		if m == nil {
 			f.say("could not end %s: there is no key for %s now", handle, marketTitle(r.Market))
+			endErr = errors.Join(endErr, fmt.Errorf("ending %s (%s on %s): no market key configured", handle, r.ID, marketTitle(r.Market)))
 			continue
 		}
 		why, cause := e.Why, ""
@@ -6903,6 +7428,7 @@ func (f *Fleet) end(ctx context.Context, v *View, endings []Ending) error {
 		if err := m.End(ctx, r.ID); err != nil {
 			// Said, and tried again at the next look; ledger entry is retained until deleted.
 			f.say("could not end %s on %s: %v", handle, marketTitle(r.Market), err)
+			endErr = errors.Join(endErr, fmt.Errorf("ending %s (%s on %s): %w", handle, r.ID, marketTitle(r.Market), err))
 			continue
 		}
 		v.removeLiveRental(r.Market, r.ID)
@@ -6916,11 +7442,13 @@ func (f *Fleet) end(ctx context.Context, v *View, endings []Ending) error {
 		if rec != nil {
 			rec.Why, rec.Cause = why, cause
 		}
-		f.event(r, handle, "ended", why)
 		if err := f.retire(v.Ledger, key, endAt); err != nil {
-			return err
+			f.say("ended %s on %s, but retiring to spent.jsonl failed: %v", handle, marketTitle(r.Market), err)
+			retireErr = errors.Join(retireErr, err)
+		} else {
+			f.event(r, handle, "ended", why)
+			f.say("ended %s: %s", handle, why)
 		}
-		f.say("ended %s: %s", handle, why)
 		if e.Worker != nil {
 			if e.Worker.Rental == r {
 				if len(e.Worker.ExtraRentals) > 0 {
@@ -6944,7 +7472,7 @@ func (f *Fleet) end(ctx context.Context, v *View, endings []Ending) error {
 			}
 		}
 	}
-	return f.writeLedger(v.Ledger)
+	return endErr, errors.Join(retireErr, f.writeLedger(v.Ledger))
 }
 
 // release hands back the jobs of machines that are gone. It is said, not stopped for, when it

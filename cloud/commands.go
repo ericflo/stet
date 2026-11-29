@@ -577,7 +577,7 @@ func tick(ctx context.Context, f *Fleet) (err error) {
 			}
 			switch {
 			case r.live() || r.Unconfirmed:
-				projectedLive = max(0, projectedLive-1)
+				projectedLive = max(0, projectedLive-r.replicaCount())
 				if validRate(r.Price) {
 					projectedHourly = max(0, projectedHourly-r.Price)
 				}
@@ -773,7 +773,20 @@ func tick(ctx context.Context, f *Fleet) (err error) {
 		}
 		// Keep the smallest prefix of dispute evictions that strictly increases the number of
 		// affordable replacement launches beyond what already fits in free slots without evicting.
-		baseWant := max(0, d.Launch-len(disputeEnds))
+		disputeSlots := func(e Ending) int {
+			r := e.Rental
+			if r == nil && e.Worker != nil {
+				r = e.Worker.Rental
+			}
+			if r != nil && (r.live() || r.Unconfirmed) {
+				return r.replicaCount()
+			}
+			return 0
+		}
+		baseWant := d.Launch
+		if f.o.MaxWorkers > 0 {
+			baseWant = min(d.Launch, max(0, workerCap-baseLive))
+		}
 		curHourly, curLive := baseHourly, baseLive
 		bestK := 0
 		bestAchievable := simulateLaunches(baseWant, curLive, curHourly, v.Today)
@@ -783,13 +796,16 @@ func tick(ctx context.Context, f *Fleet) (err error) {
 			if r == nil && e.Worker != nil {
 				r = e.Worker.Rental
 			}
-			if r != nil && (r.live() || r.Unconfirmed) {
-				curLive = max(0, curLive-1)
-				if validRate(r.Price) {
+			if slots := disputeSlots(e); slots > 0 {
+				curLive = max(0, curLive-slots)
+				if r != nil && validRate(r.Price) {
 					curHourly = max(0, curHourly-r.Price)
 				}
 			}
-			wantK := min(d.Launch, baseWant+k)
+			wantK := d.Launch
+			if f.o.MaxWorkers > 0 {
+				wantK = min(d.Launch, max(0, workerCap-curLive))
+			}
 			if achievable := simulateLaunches(wantK, curLive, curHourly, v.Today); achievable > bestAchievable {
 				bestAchievable = achievable
 				bestK = k
@@ -797,8 +813,18 @@ func tick(ctx context.Context, f *Fleet) (err error) {
 		}
 		keptDispute := disputeEnds[:bestK]
 		if dropped := len(disputeEnds) - bestK; dropped > 0 {
-			d.Live += dropped
-			d.Launch = max(0, d.Launch-dropped)
+			droppedSlots := 0
+			for _, e := range disputeEnds[bestK:] {
+				if slots := disputeSlots(e); slots > 0 {
+					droppedSlots += slots
+				} else {
+					droppedSlots++
+				}
+			}
+			d.Live += droppedSlots
+			if pol.MaxWorkers > 0 {
+				d.Launch = max(0, min(d.Launch, max(0, pol.MaxWorkers-d.Live)))
+			}
 			d.LaunchLong = min(d.LaunchLong, d.Launch)
 			d.LaunchEarly = min(d.LaunchEarly, max(0, d.Launch-d.LaunchLong))
 			d.LaunchRuns = min(d.LaunchRuns, max(0, d.Launch-d.LaunchLong-d.LaunchEarly))
@@ -849,7 +875,7 @@ func tick(ctx context.Context, f *Fleet) (err error) {
 					}
 					evict = append(evict, wk)
 					candHourly = max(0, candHourly-wk.Rental.Price)
-					candLive = max(0, candLive-1)
+					candLive = max(0, candLive-wk.Rental.replicaCount())
 				}
 				hourlyOK := f.o.MaxHourly > 0 && candHourly+needHourly <= f.o.MaxHourly+1e-9
 				slotOK := f.o.MaxWorkers <= 0 || candLive < f.o.MaxWorkers
@@ -861,7 +887,7 @@ func tick(ctx context.Context, f *Fleet) (err error) {
 					for _, wk := range evict {
 						d.End = append(d.End, Ending{Worker: wk, Why: why})
 						endingWorkers[wk] = true
-						d.Live = max(0, d.Live-1)
+						d.Live = max(0, d.Live-max(1, wk.liveSlots()))
 					}
 				}
 			}
@@ -1056,7 +1082,7 @@ func reconcileExaminerOnce(ctx context.Context, f *Fleet) error {
 				}
 				continue
 			}
-			liveWorkers++
+			liveWorkers += max(1, p.Replicas)
 			if validRate(p.Cost) {
 				hourlyWorkers += p.Cost
 			}
@@ -1073,7 +1099,7 @@ func reconcileExaminerOnce(ctx context.Context, f *Fleet) error {
 			if h := owner(l, r); h != "" && knownHandles[h] {
 				if r.live() || r.Unconfirmed {
 					seen[key] = true
-					liveWorkers++
+					liveWorkers += r.replicaCount()
 					if validRate(r.Price) {
 						hourlyWorkers += r.Price
 					}
@@ -1272,7 +1298,11 @@ func cmdExaminerResolve(ctx context.Context, f *Fleet, end bool, clearLabel stri
 		return fmt.Errorf("examiner resolve requires VAST_API_KEY in %s (or environment)", f.o.Credentials)
 	}
 	return resolvePendingExaminer(ctx, f.o.Home, prov, f.now, f.say, f.o.DryRun, end, clearLabel, func(rec podRecord) error {
-		return appendExaminerSpend(f.spentLog(), rec)
+		if err := appendExaminerSpend(f.spentLog(), rec); err != nil {
+			return err
+		}
+		f.pruneUnflushedExaminer(rec.ID)
+		return nil
 	})
 }
 
@@ -1415,7 +1445,8 @@ func cmdDown(ctx context.Context, f *Fleet, force bool, handles []string) error 
 	if len(endings) == 0 {
 		f.say("nothing to end")
 	}
-	return f.end(ctx, v, endings)
+	endErr, writeErr := f.endWithResults(ctx, v, endings)
+	return errors.Join(endErr, writeErr)
 }
 
 // cmdWorkersResolve reconciles unresolved pending worker create reservations AND persisted
