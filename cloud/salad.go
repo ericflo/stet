@@ -301,11 +301,14 @@ func saladGroupRental(g saladGroup, byID map[string]saladClass) Rental {
 			missingClassPrice = true
 		}
 	}
+	if len(g.Container.Resources.GPUClasses) == 0 {
+		missingClassPrice = true
+	}
 	if validRate(unitPrice) {
 		r.Price = unitPrice * float64(replicas)
-		if missingClassPrice {
-			r.PartialRate = true
-		}
+	}
+	if missingClassPrice {
+		r.PartialRate = true
 	}
 	return r
 }

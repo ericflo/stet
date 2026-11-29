@@ -129,15 +129,15 @@ func (m *liumMarket) Offers(ctx context.Context, n Need) ([]Offer, error) {
 	return out, nil
 }
 
-// Rent rents one GPU on a node. Lium takes a container's settings only from a template, so each
-// machine has a template of its own, used once: its environment, the worker script among it,
-// and the worker as the container's command. The rent pays no more than the price offered
-// (409 when it rose: the next offer may do), ends the pod by itself after liumHours, and is
-// asked again, with the same idempotency key, when its answer is lost.
-func (m *liumMarket) Rent(ctx context.Context, o Offer, l Launch) (*Rental, error) {
-	key := sshKey(l)
-	if key == "" {
-		return nil, fmt.Errorf("%w: Lium rents only with an SSH public key: there is none in ~/.ssh", errRentRejected)
+// PrepareRent creates Lium's one-time container template before Fleet performs its final
+// admission refresh and writes the pending reservation, so a slow POST /templates call never
+// ages an approved admission snapshot before POST /executors/{id}/rent.
+func (m *liumMarket) PrepareRent(ctx context.Context, _ Offer, l Launch) (Launch, error) {
+	if sshKey(l) == "" {
+		return l, fmt.Errorf("%w: Lium rents only with an SSH public key: there is none in ~/.ssh", errRentRejected)
+	}
+	if l.TemplateID != "" {
+		return l, nil
 	}
 	// A Lium container's own disk is a few GB, most of it the image's: stet, its libraries
 	// and what it fetches go on the pod's volume, /workspace.
@@ -158,16 +158,36 @@ func (m *liumMarket) Rent(ctx context.Context, o Offer, l Launch) (*Rental, erro
 		"is_private": true, "one_time_template": true,
 	}, &tpl); err != nil {
 		if errors.Is(err, errRequestNotSent) {
-			return nil, fmt.Errorf("%w: Lium's template for %s: %w", errRentNotSent, l.Name, err)
+			return l, fmt.Errorf("%w: Lium's template for %s: %w", errRentNotSent, l.Name, err)
 		}
 		// Template creation alone never rents a GPU instance.
-		return nil, fmt.Errorf("%w: Lium's template for %s: %w", errRentRejected, l.Name, err)
+		return l, fmt.Errorf("%w: Lium's template for %s: %w", errRentRejected, l.Name, err)
 	}
 	if tpl.ID == "" {
-		return nil, fmt.Errorf("%w: Lium made a template, and gave no ID for it", errRentRejected)
+		return l, fmt.Errorf("%w: Lium made a template, and gave no ID for it", errRentRejected)
+	}
+	l.TemplateID = tpl.ID
+	return l, nil
+}
+
+// Rent rents one GPU on a node. Lium takes a container's settings only from a template, so each
+// machine has a template of its own, used once: its environment, the worker script among it,
+// and the worker as the container's command. The rent pays no more than the price offered
+// (409 when it rose: the next offer may do) and ends the pod by itself after liumHours.
+func (m *liumMarket) Rent(ctx context.Context, o Offer, l Launch) (*Rental, error) {
+	key := sshKey(l)
+	if key == "" {
+		return nil, fmt.Errorf("%w: Lium rents only with an SSH public key: there is none in ~/.ssh", errRentRejected)
+	}
+	if l.TemplateID == "" {
+		var err error
+		l, err = m.PrepareRent(ctx, o, l)
+		if err != nil {
+			return nil, err
+		}
 	}
 	body := map[string]any{
-		"pod_name": l.Name, "user_public_key": key, "template_id": tpl.ID, "gpu_count": 1, "termination_hours": liumHours,
+		"pod_name": l.Name, "user_public_key": key, "template_id": l.TemplateID, "gpu_count": 1, "termination_hours": liumHours,
 		"expected_price_per_gpu_hour": o.Price, "enable_backups": false, "enable_jupyter": false, "enable_volume_encryption": false,
 	}
 	idem := map[string]string{"Idempotency-Key": newID()}

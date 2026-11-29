@@ -382,6 +382,48 @@ func tick(ctx context.Context, f *Fleet) (err error) {
 				f.say("examiner: %v", exErr)
 			}
 		}
+		if isSpendJournalWriteOnly(err) && v != nil && v.Work != nil {
+			// spent.jsonl is temporarily unwritable while fleet.json is healthy: still run
+			// non-dispute worker teardowns (idle/stopped/quiet/broken/terminating/orphans)
+			// so live GPUs are never stranded burning money, while blocking all paid creates.
+			if f.examiner != nil {
+				_ = f.syncExaminerView(v)
+			}
+			pol := f.o.Policy
+			pol.MaxWorkers = max(0, pol.MaxWorkers-v.ExaminerLive-v.extraWorkerLiveCount())
+			d := pol.decideNext(v.Work, v.Workers, v.Today, f.now(), 0)
+			var safeEnds []Ending
+			for _, e := range d.End {
+				if e.Why != "idle while a fresh machine is needed to break a dispute" {
+					safeEnds = append(safeEnds, e)
+				}
+			}
+			for _, orph := range v.OrphanRentals {
+				if orph != nil && (orph.Terminating || ((orph.State == "stopped" || orph.State == "unknown") && !orph.Unconfirmed)) {
+					why := "stopped unpooled machine"
+					if orph.Terminating {
+						why = "outstanding termination on unpooled machine"
+					} else if orph.State == "unknown" {
+						statusWord := strings.ToLower(orph.Status)
+						if statusWord == "" {
+							statusWord = "unknown"
+						}
+						why = "unpooled machine in unrecoverable status (" + statusWord + ")"
+					}
+					safeEnds = append(safeEnds, Ending{Rental: orph, Why: why})
+				}
+			}
+			if len(safeEnds) > 0 {
+				endErr, werr := f.endWithResults(ctx, v, safeEnds)
+				if endErr != nil {
+					err = errors.Join(err, endErr)
+				}
+				if werr != nil && !isSpendJournalWriteOnly(werr) {
+					err = errors.Join(err, werr)
+				}
+			}
+			f.release(ctx, d.Release)
+		}
 		return err
 	}
 	rec.seenWork(v, f.o.Policy, f.now())
@@ -1041,7 +1083,7 @@ func reconcileExaminerOnce(ctx context.Context, f *Fleet) error {
 				}
 			}
 		}
-		spentSum, serr := f.readSpentSummary()
+		spentSum, serr := f.readSpentSummaryWithPending(l)
 		if serr != nil && acctErr == nil {
 			acctErr = fmt.Errorf("reading spend log: %w", serr)
 		}
@@ -1093,7 +1135,7 @@ func reconcileExaminerOnce(ctx context.Context, f *Fleet) error {
 		for i := range rentals {
 			r := &rentals[i]
 			key := ledgerKey(r.Market, r.ID)
-			if seen[key] {
+			if seen[key] || (spentSum != nil && spentSum.hasContract(r.Market, r.ID)) {
 				continue
 			}
 			if h := owner(l, r); h != "" && knownHandles[h] {
@@ -1163,7 +1205,7 @@ func reconcileExaminerOnce(ctx context.Context, f *Fleet) error {
 			UnconfirmedKeys: unconfirmed,
 			AnsweredMarkets: answeredMarkets,
 		}
-		if spentSum, serr := f.readSpentSummary(); serr == nil {
+		if spentSum, serr := f.readSpentSummaryWithPending(l); serr == nil {
 			seenWV := map[string]bool{}
 			for key, p := range l.Pods {
 				if p == nil || spentSum.hasContract(p.market(), p.ID) {
@@ -1183,7 +1225,7 @@ func reconcileExaminerOnce(ctx context.Context, f *Fleet) error {
 			for i := range rentals {
 				r := rentals[i]
 				key := ledgerKey(r.Market, r.ID)
-				if seenWV[key] {
+				if seenWV[key] || spentSum.hasContract(r.Market, r.ID) {
 					continue
 				}
 				if h := owner(l, &r); h != "" && knownH[h] && (r.live() || r.Unconfirmed) {
@@ -1360,11 +1402,12 @@ func cmdDown(ctx context.Context, f *Fleet, force bool, handles []string) error 
 		return err
 	}
 	defer unlock()
-	// Teardown must proceed independently of provider billing sync, Retry-After backoffs, and
-	// unrelated examiner ownership/reconciliation bookkeeping.
-	v, err := f.lookWithOptions(ctx, false, false)
-	if err != nil {
-		return err
+	// Teardown must proceed independently of provider billing sync, Retry-After backoffs,
+	// unrelated examiner bookkeeping, and temporary spent.jsonl write errors (whose terminal
+	// records are staged into writable fleet.json).
+	v, lookErr := f.lookWithOptions(ctx, false, false)
+	if lookErr != nil && !isSpendJournalWriteOnly(lookErr) {
+		return lookErr
 	}
 	want, found := map[string]bool{}, map[string]bool{}
 	for _, h := range handles {
@@ -1446,7 +1489,7 @@ func cmdDown(ctx context.Context, f *Fleet, force bool, handles []string) error 
 		f.say("nothing to end")
 	}
 	endErr, writeErr := f.endWithResults(ctx, v, endings)
-	return errors.Join(endErr, writeErr)
+	return errors.Join(lookErr, endErr, writeErr)
 }
 
 // cmdWorkersResolve reconciles unresolved pending worker create reservations AND persisted
@@ -1500,20 +1543,46 @@ func cmdWorkersResolve(ctx context.Context, f *Fleet, end bool, clearIDs ...stri
 		}
 	}
 	sort.Strings(pkeys)
+	now := f.now()
+	changed := false
+	var firstErr error
+	flushed, ferr := f.flushPendingSpends(l)
+	if flushed {
+		changed = true
+	}
+	if ferr != nil {
+		firstErr = ferr
+	}
 	if len(pkeys) == 0 && len(termKeys) == 0 {
+		if changed && !f.o.DryRun {
+			if werr := f.writeLedger(l); werr != nil {
+				firstErr = errors.Join(firstErr, werr)
+			}
+		}
 		if len(clearList) > 0 {
-			return fmt.Errorf("no pending worker reservation matching --clear %s", strings.Join(clearList, ", "))
+			return errors.Join(firstErr, fmt.Errorf("no pending worker reservation matching --clear %s", strings.Join(clearList, ", ")))
+		}
+		if firstErr != nil {
+			return firstErr
+		}
+		if flushed {
+			f.say("flushed pending worker spend records to spent.jsonl")
+			return nil
+		}
+		if len(l.PendingSpends) > 0 {
+			f.say("would flush %d pending worker spend record(s) to spent.jsonl", len(l.PendingSpends))
+			return nil
 		}
 		f.say("no pending worker reservations in fleet.json")
 		return nil
 	}
-	spentSum, err := f.readSpentSummary()
+	spentSum, err := f.readSpentSummaryWithPending(l)
 	if err != nil {
+		if changed && !f.o.DryRun {
+			_ = f.writeLedger(l)
+		}
 		return fmt.Errorf("reading spend log: %w", err)
 	}
-	now := f.now()
-	changed := false
-	var firstErr error
 	for _, cid := range clearList {
 		if l.Pending[cid] == nil {
 			e := fmt.Errorf("no pending worker reservation matching --clear %q", cid)
@@ -1625,8 +1694,13 @@ func cmdWorkersResolve(ctx context.Context, f *Fleet, end bool, clearIDs ...stri
 					ts.clearUnconfirmedZero(rec.FixedCostEstimated)
 					rec.setTransferState(ts)
 					f.event(&Rental{Market: mName, ID: rec.ID, Name: rec.Handle, Host: rec.Host, Card: rec.GPU, Price: rec.Cost}, rec.Handle, "ended", rec.Why)
-					if rerr := f.retire(l, key, endAt); rerr != nil && firstErr == nil {
-						firstErr = rerr
+					if rerr := f.retire(l, key, endAt); rerr != nil {
+						if ps := l.PendingSpends[key]; ps != nil {
+							spentSum.addRecord(*ps)
+						}
+						if firstErr == nil {
+							firstErr = rerr
+						}
 					}
 					endedTermKeys[key] = true
 					changed = true
@@ -1715,8 +1789,13 @@ func cmdWorkersResolve(ctx context.Context, f *Fleet, end bool, clearIDs ...stri
 			rec.setTransferState(ts)
 		}
 		f.event(&Rental{Market: mName, ID: rec.ID, Name: rec.Handle, Host: rec.Host, Card: rec.GPU, Price: rec.Cost}, rec.Handle, "ended", rec.Why)
-		if rerr := f.retire(l, key, endAt); rerr != nil && firstErr == nil {
-			firstErr = rerr
+		if rerr := f.retire(l, key, endAt); rerr != nil {
+			if ps := l.PendingSpends[key]; ps != nil {
+				spentSum.addRecord(*ps)
+			}
+			if firstErr == nil {
+				firstErr = rerr
+			}
 		}
 		endedTermKeys[key] = true
 		changed = true
@@ -1898,7 +1977,10 @@ func cmdWorkersResolve(ctx context.Context, f *Fleet, end bool, clearIDs ...stri
 			endAt := resolveStopTime(start, now, p.EndedAt)
 			l.Pods[key] = rec
 			if rerr := f.retire(l, key, endAt); rerr != nil {
-				delete(l.Pods, key)
+				if ps := l.PendingSpends[key]; ps != nil {
+					spentSum.addRecord(*ps)
+				}
+				changed = true
 				if firstErr == nil {
 					firstErr = rerr
 				}
@@ -1975,8 +2057,13 @@ func cmdWorkersResolve(ctx context.Context, f *Fleet, end bool, clearIDs ...stri
 		}
 		l.Pods[key] = rec
 		f.event(p, pr.Handle, "ended", rec.Why)
-		if rerr := f.retire(l, key, endAt); rerr != nil && firstErr == nil {
-			firstErr = rerr
+		if rerr := f.retire(l, key, endAt); rerr != nil {
+			if ps := l.PendingSpends[key]; ps != nil {
+				spentSum.addRecord(*ps)
+			}
+			if firstErr == nil {
+				firstErr = rerr
+			}
 		}
 		delete(l.Pending, id)
 		changed = true
@@ -2041,8 +2128,17 @@ func cmdDownRentalMeta(ctx context.Context, f *Fleet, market, id string, meta *R
 			if meta != nil {
 				pendingID = meta.PendingID
 			}
-			if spentSum, serr := f.readSpentSummary(); serr == nil && spentSum.hasContract(market, id) {
-				cleared := false
+			var flushErr error
+			flushed := false
+			hadPendingKey := l.PendingSpends[key] != nil
+			if hadPendingKey {
+				flushed, flushErr = f.flushPendingSpends(l)
+			}
+			spentSum, serr := f.readSpentSummary()
+			inSpent := (serr == nil && spentSum.hasContract(market, id)) || (hadPendingKey && l.PendingSpends[key] == nil)
+			inPendingSpend := l.PendingSpends[key] != nil
+			if inSpent || inPendingSpend {
+				cleared := flushed
 				if l.Pods[key] != nil {
 					delete(l.Pods, key)
 					cleared = true
@@ -2053,11 +2149,15 @@ func cmdDownRentalMeta(ctx context.Context, f *Fleet, market, id string, meta *R
 				}
 				if cleared {
 					if err := f.writeLedger(l); err != nil {
-						return fmt.Errorf("clearing already-retired probe %s on %s from fleet ledger failed: %w", id, marketTitle(market), err)
+						return errors.Join(flushErr, fmt.Errorf("clearing already-retired probe %s on %s from fleet ledger failed: %w", id, marketTitle(market), err))
 					}
 				}
-				f.say("cleared probe %s on %s: already retired in spent.jsonl", id, marketTitle(market))
-				return nil
+				if inSpent {
+					f.say("cleared probe %s on %s: already retired in spent.jsonl", id, marketTitle(market))
+				} else {
+					f.say("cleared probe %s on %s: already retired (awaiting spent.jsonl flush)", id, marketTitle(market))
+				}
+				return flushErr
 			}
 			rec = l.Pods[key]
 			now := f.now()
@@ -2216,7 +2316,11 @@ func cmdDownRentalMeta(ctx context.Context, f *Fleet, market, id string, meta *R
 			rec.setTransferState(ts)
 		}
 		if err := f.retire(l, key, endAt); err != nil {
-			return fmt.Errorf("ended probe %s on %s, but retiring ledger entry failed: %w", id, marketTitle(market), err)
+			werr := f.writeLedger(l)
+			return errors.Join(
+				fmt.Errorf("ended probe %s on %s, but retiring ledger entry failed: %w", id, marketTitle(market), err),
+				werr,
+			)
 		}
 		if err := f.writeLedger(l); err != nil {
 			return fmt.Errorf("ended probe %s on %s, but writing fleet ledger failed: %w", id, marketTitle(market), err)

@@ -244,9 +244,29 @@ type vastInstancesPage struct {
 	LabelCounts map[string]int
 }
 
+func decodeOptionalVastInt(fields map[string]json.RawMessage, name string) (*int, error) {
+	raw, ok := fields[name]
+	if !ok {
+		return nil, nil
+	}
+	trim := bytes.TrimSpace(raw)
+	if len(trim) == 0 || bytes.Equal(trim, []byte("null")) {
+		return nil, nil
+	}
+	var n int
+	if err := json.Unmarshal(trim, &n); err != nil {
+		return nil, err
+	}
+	if n < 0 {
+		return nil, &APIError{Market: "vast", Status: 200, Detail: fmt.Sprintf("invalid negative inventory %s=%d", name, n)}
+	}
+	return &n, nil
+}
+
 // decodeVastInstancesPage validates a Vast.ai /api/v1/instances/ response envelope, requires
-// an explicit JSON array in "instances", and validates optional pagination metadata ("count",
-// "total_count", "label_counts") before accepting the page as fresh inventory.
+// an explicit JSON array in "instances", and validates optional pagination metadata
+// ("instances_found"/"count", "total_instances"/"total_count", "label_counts") before accepting
+// the page as fresh inventory.
 func decodeVastInstancesPage(raw []byte) (vastInstancesPage, error) {
 	var page vastInstancesPage
 	fields, err := validateVastEnvelope(raw)
@@ -279,31 +299,49 @@ func decodeVastInstancesPage(raw []byte) (vastInstancesPage, error) {
 			page.NextToken = &tok
 		}
 	}
-	if cRaw, hasC := fields["count"]; hasC {
-		cTrim := bytes.TrimSpace(cRaw)
-		if len(cTrim) > 0 && !bytes.Equal(cTrim, []byte("null")) {
-			var n int
-			if err := json.Unmarshal(cTrim, &n); err != nil {
-				return page, err
-			}
-			if n < 0 || n != len(page.Instances) {
-				return page, &APIError{Market: "vast", Status: 200, Detail: fmt.Sprintf("inventory page count %d does not match %d returned instances", n, len(page.Instances))}
-			}
-			page.Count = &n
-		}
+	foundCount, err := decodeOptionalVastInt(fields, "instances_found")
+	if err != nil {
+		return page, err
 	}
-	if tcRaw, hasTC := fields["total_count"]; hasTC {
-		tcTrim := bytes.TrimSpace(tcRaw)
-		if len(tcTrim) > 0 && !bytes.Equal(tcTrim, []byte("null")) {
-			var n int
-			if err := json.Unmarshal(tcTrim, &n); err != nil {
-				return page, err
-			}
-			if n < 0 || n < len(page.Instances) {
-				return page, &APIError{Market: "vast", Status: 200, Detail: fmt.Sprintf("inventory page total_count %d is smaller than %d returned instances", n, len(page.Instances))}
-			}
-			page.TotalCount = &n
+	legacyCount, err := decodeOptionalVastInt(fields, "count")
+	if err != nil {
+		return page, err
+	}
+	if foundCount != nil && legacyCount != nil && *foundCount != *legacyCount {
+		return page, &APIError{Market: "vast", Status: 200, Detail: fmt.Sprintf("inventory page instances_found=%d disagrees with count=%d", *foundCount, *legacyCount)}
+	}
+	if foundCount != nil {
+		if *foundCount != len(page.Instances) {
+			return page, &APIError{Market: "vast", Status: 200, Detail: fmt.Sprintf("inventory page instances_found=%d does not match %d returned instances", *foundCount, len(page.Instances))}
 		}
+		page.Count = foundCount
+	} else if legacyCount != nil {
+		if *legacyCount != len(page.Instances) {
+			return page, &APIError{Market: "vast", Status: 200, Detail: fmt.Sprintf("inventory page count=%d does not match %d returned instances", *legacyCount, len(page.Instances))}
+		}
+		page.Count = legacyCount
+	}
+	totalInstances, err := decodeOptionalVastInt(fields, "total_instances")
+	if err != nil {
+		return page, err
+	}
+	legacyTotal, err := decodeOptionalVastInt(fields, "total_count")
+	if err != nil {
+		return page, err
+	}
+	if totalInstances != nil && legacyTotal != nil && *totalInstances != *legacyTotal {
+		return page, &APIError{Market: "vast", Status: 200, Detail: fmt.Sprintf("inventory page total_instances=%d disagrees with total_count=%d", *totalInstances, *legacyTotal)}
+	}
+	if totalInstances != nil {
+		if *totalInstances < len(page.Instances) {
+			return page, &APIError{Market: "vast", Status: 200, Detail: fmt.Sprintf("inventory page total_instances=%d is smaller than %d returned instances", *totalInstances, len(page.Instances))}
+		}
+		page.TotalCount = totalInstances
+	} else if legacyTotal != nil {
+		if *legacyTotal < len(page.Instances) {
+			return page, &APIError{Market: "vast", Status: 200, Detail: fmt.Sprintf("inventory page total_count=%d is smaller than %d returned instances", *legacyTotal, len(page.Instances))}
+		}
+		page.TotalCount = legacyTotal
 	}
 	if lcRaw, hasLC := fields["label_counts"]; hasLC {
 		lcTrim := bytes.TrimSpace(lcRaw)
@@ -760,13 +798,184 @@ func vastInstanceRental(i vastInstance) Rental {
 	return r
 }
 
+func vastStateRank(i vastInstance) int {
+	state, status := vastState(i)
+	switch state {
+	case "running", "starting":
+		return 4
+	case "unknown":
+		return 3
+	case "stopped":
+		if status == "offline" {
+			return 1
+		}
+		return 2
+	default:
+		return 0
+	}
+}
+
+func cloneFloatPtr(p *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func mergeVastOptCounter(id int64, field string, a, b *float64) (*float64, error) {
+	if a == nil {
+		return cloneFloatPtr(b), nil
+	}
+	if b == nil {
+		return cloneFloatPtr(a), nil
+	}
+	aOK, bOK := nonNegFinite(*a), nonNegFinite(*b)
+	if aOK != bOK {
+		return nil, fmt.Errorf("Vast inventory repeated instance %d with conflicting %s validity (%v vs %v)", id, field, *a, *b)
+	}
+	if !aOK {
+		return cloneFloatPtr(a), nil
+	}
+	if *b > *a {
+		return cloneFloatPtr(b), nil
+	}
+	return cloneFloatPtr(a), nil
+}
+
+func mergeVastSetFloat(id int64, field string, dstVal *float64, dstSet *bool, srcVal float64, srcSet bool) error {
+	if !srcSet {
+		return nil
+	}
+	if !*dstSet {
+		*dstVal = srcVal
+		*dstSet = true
+		return nil
+	}
+	dOK, sOK := nonNegFinite(*dstVal), nonNegFinite(srcVal)
+	if dOK != sOK {
+		return fmt.Errorf("Vast inventory repeated instance %d with conflicting %s validity (%v vs %v)", id, field, *dstVal, srcVal)
+	}
+	if sOK && srcVal > *dstVal {
+		*dstVal = srcVal
+	}
+	return nil
+}
+
+func mergeVastPricing(id int64, a, b *vastInstancePricing) (*vastInstancePricing, error) {
+	if a == nil && b == nil {
+		return nil, nil
+	}
+	if a == nil {
+		a = &vastInstancePricing{}
+	}
+	if b == nil {
+		b = &vastInstancePricing{}
+	}
+	var out vastInstancePricing
+	var err error
+	if out.GPUCostPerHour, err = mergeVastOptCounter(id, "instance.gpuCostPerHour", a.GPUCostPerHour, b.GPUCostPerHour); err != nil {
+		return nil, err
+	}
+	if out.DiskHour, err = mergeVastOptCounter(id, "instance.diskHour", a.DiskHour, b.DiskHour); err != nil {
+		return nil, err
+	}
+	if out.TotalHour, err = mergeVastOptCounter(id, "instance.totalHour", a.TotalHour, b.TotalHour); err != nil {
+		return nil, err
+	}
+	if out.DiscountTotalHour, err = mergeVastOptCounter(id, "instance.discountTotalHour", a.DiscountTotalHour, b.DiscountTotalHour); err != nil {
+		return nil, err
+	}
+	if out.DiscountedTotalPerHour, err = mergeVastOptCounter(id, "instance.discountedTotalPerHour", a.DiscountedTotalPerHour, b.DiscountedTotalPerHour); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// mergeVastInstances merges overlapping paginated copies of the same contract ID while preserving
+// cumulative billing observations (transfer counters, billed bandwidth, hourly compute/storage
+// rates), non-empty labels, and the more conservative lifecycle state.
+func mergeVastInstances(prev, cur vastInstance) (vastInstance, error) {
+	prevLbl, curLbl := "", ""
+	if prev.Label != nil {
+		prevLbl = *prev.Label
+	}
+	if cur.Label != nil {
+		curLbl = *cur.Label
+	}
+	if strings.TrimSpace(prevLbl) != "" && strings.TrimSpace(curLbl) != "" && prevLbl != curLbl {
+		return vastInstance{}, fmt.Errorf("Vast inventory repeated instance %d with conflicting labels %q and %q", prev.ID, prevLbl, curLbl)
+	}
+	// Prefer the more conservative (live/non-offline) lifecycle state, breaking ties in favor of
+	// the newer page row `cur`.
+	out, other := cur, prev
+	if vastStateRank(prev) > vastStateRank(cur) {
+		out, other = prev, cur
+	}
+	if (out.Label == nil || strings.TrimSpace(*out.Label) == "") && other.Label != nil && strings.TrimSpace(*other.Label) != "" {
+		lbl := *other.Label
+		out.Label = &lbl
+	}
+	if out.GPUName == "" && other.GPUName != "" {
+		out.GPUName = other.GPUName
+	}
+	if strings.TrimSpace(out.PublicIPAddr) == "" && strings.TrimSpace(other.PublicIPAddr) != "" {
+		out.PublicIPAddr = other.PublicIPAddr
+	}
+	if len(out.Ports) == 0 && len(other.Ports) > 0 {
+		out.Ports = other.Ports
+	}
+	if (out.StatusMsg == nil || strings.TrimSpace(*out.StatusMsg) == "") && other.StatusMsg != nil && strings.TrimSpace(*other.StatusMsg) != "" {
+		msg := *other.StatusMsg
+		out.StatusMsg = &msg
+	}
+	if other.StartDate > 0 && (out.StartDate <= 0 || other.StartDate < out.StartDate) {
+		out.StartDate = other.StartDate
+	}
+	if validRate(other.DPHTotal) && (!validRate(out.DPHTotal) || other.DPHTotal > out.DPHTotal) {
+		out.DPHTotal = other.DPHTotal
+	}
+	if validRate(other.DPHBase) && (!validRate(out.DPHBase) || other.DPHBase > out.DPHBase) {
+		out.DPHBase = other.DPHBase
+	}
+	var err error
+	if err = mergeVastSetFloat(prev.ID, "disk_space", &out.DiskSpace, &out.diskSpaceSet, other.DiskSpace, other.diskSpaceSet); err != nil {
+		return vastInstance{}, err
+	}
+	if err = mergeVastSetFloat(prev.ID, "storage_cost", &out.StorageCost, &out.storageCostSet, other.StorageCost, other.storageCostSet); err != nil {
+		return vastInstance{}, err
+	}
+	if err = mergeVastSetFloat(prev.ID, "storage_total_cost", &out.StorageTotalCost, &out.storageTotalCostSet, other.StorageTotalCost, other.storageTotalCostSet); err != nil {
+		return vastInstance{}, err
+	}
+	if out.InstancePricing, err = mergeVastPricing(prev.ID, out.InstancePricing, other.InstancePricing); err != nil {
+		return vastInstance{}, err
+	}
+	if err = mergeVastSetFloat(prev.ID, "inet_down_cost", &out.InetDownCost, &out.inetDownCostSet, other.InetDownCost, other.inetDownCostSet); err != nil {
+		return vastInstance{}, err
+	}
+	if err = mergeVastSetFloat(prev.ID, "inet_up_cost", &out.InetUpCost, &out.inetUpCostSet, other.InetUpCost, other.inetUpCostSet); err != nil {
+		return vastInstance{}, err
+	}
+	if out.TransferCostBilled, err = mergeVastOptCounter(prev.ID, "transfer_cost", prev.TransferCostBilled, cur.TransferCostBilled); err != nil {
+		return vastInstance{}, err
+	}
+	if out.InetDownBilled, err = mergeVastOptCounter(prev.ID, "inet_down_billed", prev.InetDownBilled, cur.InetDownBilled); err != nil {
+		return vastInstance{}, err
+	}
+	if out.InetUpBilled, err = mergeVastOptCounter(prev.ID, "inet_up_billed", prev.InetUpBilled, cur.InetUpBilled); err != nil {
+		return vastInstance{}, err
+	}
+	return out, nil
+}
+
 // listVastInstances traverses all /api/v1/instances/ pages and verifies pagination completeness
-// (per-page count, distinct contract IDs vs reported total_count, and label_counts coverage)
+// (per-page instances_found/count, distinct contract IDs vs reported total_instances/total_count,
+// and label_counts coverage) while merging cumulative billing fields across overlapping pages
 // before returning the inventory snapshot.
 func (m *vastMarket) listVastInstances(ctx context.Context) ([]vastInstance, error) {
 	var all []vastInstance
-	seenIDs := map[int64]bool{}
-	seenLabels := map[string]int{}
+	idxByID := map[int64]int{}
 	after := ""
 	seenTokens := map[string]bool{}
 	hasTotal := false
@@ -801,24 +1010,32 @@ func (m *vastMarket) listVastInstances(ctx context.Context) ([]vastInstance, err
 		}
 		newDistinctOnPage := 0
 		for _, i := range p.Instances {
-			if seenIDs[i.ID] {
+			if idx, exists := idxByID[i.ID]; exists {
+				merged, merr := mergeVastInstances(all[idx], i)
+				if merr != nil {
+					return nil, merr
+				}
+				all[idx] = merged
 				continue
 			}
-			seenIDs[i.ID] = true
+			idxByID[i.ID] = len(all)
 			newDistinctOnPage++
 			all = append(all, i)
-			lbl := ""
-			if i.Label != nil {
-				lbl = *i.Label
-			}
-			seenLabels[lbl]++
 		}
 		if page > 0 && len(p.Instances) > 0 && newDistinctOnPage == 0 {
 			return nil, fmt.Errorf("Vast inventory page %d returned %d duplicate instances with 0 new contract IDs", page+1, len(p.Instances))
 		}
 		if p.NextToken == nil || *p.NextToken == "" {
-			if hasTotal && len(seenIDs) < maxTotal {
-				return nil, fmt.Errorf("Vast inventory incomplete: reported total_count=%d (last=%d) but returned %d distinct instances", maxTotal, lastTotal, len(seenIDs))
+			if hasTotal && len(idxByID) < maxTotal {
+				return nil, fmt.Errorf("Vast inventory incomplete: reported total_instances/total_count=%d (last=%d) but returned %d distinct instances", maxTotal, lastTotal, len(idxByID))
+			}
+			seenLabels := map[string]int{}
+			for _, i := range all {
+				lbl := ""
+				if i.Label != nil {
+					lbl = *i.Label
+				}
+				seenLabels[lbl]++
 			}
 			for lbl, want := range maxLabelCounts {
 				if want > 0 && seenLabels[lbl] < want {

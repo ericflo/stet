@@ -400,6 +400,11 @@ func fleetLedgerHasVastBillingSupport(home string) bool {
 			return true
 		}
 	}
+	for _, p := range l.PendingSpends {
+		if p != nil && p.market() == "vast" && len(p.DatedTransfer) > 0 {
+			return true
+		}
+	}
 	for _, ex := range l.Examiners {
 		if ex != nil && len(ex.DatedTransfer) > 0 {
 			return true
