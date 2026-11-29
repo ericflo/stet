@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -273,10 +274,26 @@ func saladGroupRental(g saladGroup, byID map[string]saladClass) Rental {
 // Rentals are the project's container groups, each one machine. A group's display name is
 // the worker key's handle; its name has more after it, since Salad never takes a name twice.
 func (m *saladMarket) Rentals(ctx context.Context) ([]Rental, error) {
-	var out struct {
-		Items []saladGroup `json:"items"`
+	var raw json.RawMessage
+	if _, err := m.a.do(ctx, "GET", m.orgPath()+"/projects/"+url.PathEscape(m.project)+"/containers", nil, &raw); err != nil {
+		return nil, err
 	}
-	if _, err := m.a.do(ctx, "GET", m.orgPath()+"/projects/"+url.PathEscape(m.project)+"/containers", nil, &out); err != nil {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || b[0] != '{' {
+		return nil, &APIError{Market: "salad", Status: 200, Detail: "expected JSON object in Salad inventory response"}
+	}
+	var out struct {
+		Items json.RawMessage `json:"items"`
+	}
+	if err := json.Unmarshal(b, &out); err != nil {
+		return nil, err
+	}
+	ib := bytes.TrimSpace(out.Items)
+	if len(ib) == 0 || ib[0] != '[' {
+		return nil, &APIError{Market: "salad", Status: 200, Detail: "missing items array in Salad inventory response"}
+	}
+	var items []saladGroup
+	if err := json.Unmarshal(ib, &items); err != nil {
 		return nil, err
 	}
 	classes, _ := m.gpuClasses(ctx) // for the price; without them it is not known
@@ -285,7 +302,7 @@ func (m *saladMarket) Rentals(ctx context.Context) ([]Rental, error) {
 		byID[c.ID] = c
 	}
 	var rentals []Rental
-	for _, g := range out.Items {
+	for _, g := range items {
 		rentals = append(rentals, saladGroupRental(g, byID))
 	}
 	return rentals, nil

@@ -227,27 +227,60 @@ func (r *RunPod) do(ctx context.Context, method, path string, body any, into any
 func (r *RunPod) pods(ctx context.Context) ([]Pod, error) {
 	var all []Pod
 	cursor := ""
-	for {
+	seenCursors := map[string]bool{}
+	for pageNum := 0; pageNum < 100; pageNum++ {
 		q := url.Values{"limit": {"1000"}}
 		if cursor != "" {
 			q.Set("cursor", cursor)
 		}
+		var raw json.RawMessage
+		if _, err := r.do(ctx, "GET", "/pods?"+q.Encode(), nil, &raw); err != nil {
+			return nil, err
+		}
+		b := bytes.TrimSpace(raw)
+		if len(b) == 0 || b[0] != '{' {
+			return nil, &RunPodError{Status: 200, Detail: "expected JSON object in RunPod pods response"}
+		}
 		var page struct {
-			Pods       []Pod `json:"pods"`
+			Error      json.RawMessage `json:"error"`
+			Errors     json.RawMessage `json:"errors"`
+			Pods       json.RawMessage `json:"pods"`
 			Pagination struct {
 				NextCursor  string `json:"nextCursor"`
 				HasNextPage bool   `json:"hasNextPage"`
 			} `json:"pagination"`
 		}
-		if _, err := r.do(ctx, "GET", "/pods?"+q.Encode(), nil, &page); err != nil {
+		if err := json.Unmarshal(b, &page); err != nil {
 			return nil, err
 		}
-		all = append(all, page.Pods...)
-		if !page.Pagination.HasNextPage || page.Pagination.NextCursor == "" {
+		for _, er := range []json.RawMessage{page.Error, page.Errors} {
+			et := bytes.TrimSpace(er)
+			if len(et) > 0 && !bytes.Equal(et, []byte("null")) && !bytes.Equal(et, []byte(`""`)) && !bytes.Equal(et, []byte("[]")) && !bytes.Equal(et, []byte("false")) {
+				return nil, &RunPodError{Status: 200, Detail: strings.Trim(string(et), `"`)}
+			}
+		}
+		pb := bytes.TrimSpace(page.Pods)
+		if len(pb) == 0 || pb[0] != '[' {
+			return nil, &RunPodError{Status: 200, Detail: "missing pods array in RunPod inventory response"}
+		}
+		var pods []Pod
+		if err := json.Unmarshal(pb, &pods); err != nil {
+			return nil, err
+		}
+		all = append(all, pods...)
+		if !page.Pagination.HasNextPage {
 			return all, nil
 		}
+		if page.Pagination.NextCursor == "" {
+			return nil, fmt.Errorf("RunPod pods pagination returned hasNextPage=true with empty nextCursor")
+		}
+		if seenCursors[page.Pagination.NextCursor] || page.Pagination.NextCursor == cursor {
+			return nil, fmt.Errorf("RunPod pods pagination repeated cursor %q", page.Pagination.NextCursor)
+		}
+		seenCursors[page.Pagination.NextCursor] = true
 		cursor = page.Pagination.NextCursor
 	}
+	return all, fmt.Errorf("RunPod listed more than 100 pages of pods")
 }
 
 // create rents a pod. errNoRoom means RunPod has no machine of that kind free now. A

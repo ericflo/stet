@@ -370,7 +370,199 @@ func markExaminerBillingSupported(home string) {
 	if home == "" {
 		return
 	}
-	_ = os.WriteFile(examinerBillingSupportedPath(home), []byte("1\n"), 0o600)
+	_ = writeAtomic0600(home, "examiner-billing-supported.tmp-*", examinerBillingSupportedPath(home), []byte("1\n"))
+}
+
+// fleetLedgerHasVastBillingSupport reports whether fleet.json in home already records durable
+// proof that Vast.ai's dated billing endpoint previously answered HTTP 200.
+func fleetLedgerHasVastBillingSupport(home string) bool {
+	if home == "" {
+		return false
+	}
+	raw, err := os.ReadFile(filepath.Join(home, "fleet.json"))
+	if err != nil {
+		return false
+	}
+	var l ledger
+	if err := json.Unmarshal(raw, &l); err != nil {
+		return false
+	}
+	if l.BillingSupported["vast"] {
+		return true
+	}
+	for ck, days := range l.DatedCharges {
+		if strings.HasPrefix(ck, "vast:") && len(days) > 0 {
+			return true
+		}
+	}
+	for _, p := range l.Pods {
+		if p != nil && p.market() == "vast" && len(p.DatedTransfer) > 0 {
+			return true
+		}
+	}
+	for _, ex := range l.Examiners {
+		if ex != nil && len(ex.DatedTransfer) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// spentHasVastDatedTransfer reports whether spent.jsonl in home contains any Vast record with
+// persisted provider-dated bandwidth charges, proving historical billing endpoint support.
+func spentHasVastDatedTransfer(home string) bool {
+	if home == "" {
+		return false
+	}
+	sum, err := readSpentFile(filepath.Join(home, "spent.jsonl"))
+	if err != nil || sum == nil {
+		return false
+	}
+	for _, r := range sum.records {
+		if r.market() == "vast" && len(r.DatedTransfer) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// readFleetExaminers reads persisted owned examiner observations from fleet.json (best-effort)
+// so Examiner.Reconcile and EnforceTimeout preserve offline/stopped interval starts and frozen
+// terminal timestamps observed earlier by worker/status CLIs.
+func readFleetExaminers(home string) map[string]*ExaminerInstance {
+	if home == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(home, "fleet.json"))
+	if err != nil {
+		return nil
+	}
+	var l ledger
+	if err := json.Unmarshal(raw, &l); err != nil || len(l.Examiners) == 0 {
+		return nil
+	}
+	return l.Examiners
+}
+
+// readFleetExaminerLabel looks up a previously observed Vast instance ID for a reserved
+// examiner label recorded in fleet.json (best-effort), so examiner snapshots and PendingRent
+// reconciliation recognize contracts already discovered or retired by worker/status CLIs.
+func readFleetExaminerLabel(home, label string) string {
+	if home == "" || label == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(filepath.Join(home, "fleet.json"))
+	if err != nil {
+		return ""
+	}
+	var l ledger
+	if err := json.Unmarshal(raw, &l); err != nil || len(l.ExaminerLabels) == 0 {
+		return ""
+	}
+	return l.ExaminerLabels[label]
+}
+
+// mergeFleetExaminersIntoUnresolved folds persisted fleet.json examiner observations (such as
+// offline/stopped interval starts or frozen terminal timestamps) into saved.Unresolved entries.
+func mergeFleetExaminersIntoUnresolved(unresolved []ExaminerInstance, fleetEx map[string]*ExaminerInstance) []ExaminerInstance {
+	if len(unresolved) == 0 || len(fleetEx) == 0 {
+		return unresolved
+	}
+	out := make([]ExaminerInstance, len(unresolved))
+	for i, u := range unresolved {
+		if fex := fleetEx[u.ID]; fex != nil {
+			u = mergeExaminerInstance(u, *fex)
+		}
+		out[i] = u
+	}
+	return out
+}
+
+// mergeFleetExaminerIntoSaved folds a persisted fleet.json observation for saved.InstanceID into
+// saved (preserving earlier creation time, higher rates/transfer charges, and newer offline or
+// stopped billing history). When fleet.json recorded a confirmed terminal observation at a frozen
+// timestamp <= now, it returns the terminal ExaminerInstance and terminal=true so Examiner
+// reconciliation can retire the contract at its exact terminal timestamp without inflating to now.
+func mergeFleetExaminerIntoSaved(saved *examinerState, fex *ExaminerInstance, now time.Time) (termInst ExaminerInstance, terminal bool) {
+	if saved == nil || saved.InstanceID == "" || fex == nil || fex.ID != saved.InstanceID {
+		return ExaminerInstance{}, false
+	}
+	if !fex.Created.IsZero() && (saved.Created.IsZero() || fex.Created.Before(saved.Created)) {
+		saved.Created = fex.Created
+	}
+	saved.Price, saved.DiskCost = examinerObservedRate(saved.Price, saved.DiskCost, *fex)
+	fexTerm := (fex.State == "ended" || fex.State == "gone") && !fex.ObservedLiveAt.IsZero() && !fex.ObservedLiveAt.After(now)
+	startForMerge := saved.Created
+	if startForMerge.IsZero() {
+		startForMerge = now
+	}
+	mergeAt := now
+	if fexTerm {
+		mergeAt = fex.ObservedLiveAt
+	}
+	est, estFlag, ts, _ := mergeExaminerTransfer(
+		saved.TransferDollars, saved.TransferEstimated, saved.transferState(),
+		fex.TransferDollars, fex.TransferEstimated, fex.transferState(),
+		fex.State, startForMerge, mergeAt,
+	)
+	saved.TransferDollars = est
+	saved.TransferEstimated = estFlag
+	saved.setTransferState(ts)
+	if fex.hasBillingHistory() && (!saved.hasBillingHistory() || !saved.latestBillingTime().After(fex.latestBillingTime())) {
+		saved.Stopped = fex.Stopped
+		saved.Offline = fex.Offline
+		saved.Unconfirmed = fex.Unconfirmed
+		saved.StoppedAt = fex.StoppedAt
+		saved.StoppedSeen = fex.StoppedSeen
+		saved.ResumeAt = fex.ResumeAt
+		saved.Segments = cloneBillingSegments(fex.Segments)
+		saved.ObservedLiveAt = fex.ObservedLiveAt
+		if validRate(saved.DiskCost) || saved.Offline {
+			saved.DiskCostUnknown = false
+		} else {
+			saved.DiskCostUnknown = fex.DiskCostUnknown
+		}
+	} else {
+		if validRate(saved.DiskCost) || saved.Offline {
+			saved.DiskCostUnknown = false
+		} else if !saved.hasBillingHistory() && fex.DiskCostUnknown {
+			saved.DiskCostUnknown = true
+		}
+		if !fexTerm && fex.ObservedLiveAt.After(saved.ObservedLiveAt) {
+			saved.ObservedLiveAt = fex.ObservedLiveAt
+		}
+		if fex.Unconfirmed && !saved.latestBillingTime().After(fex.latestBillingTime()) {
+			saved.Unconfirmed = true
+		}
+	}
+	if !fexTerm {
+		return ExaminerInstance{}, false
+	}
+	label := fex.Label
+	if label == "" {
+		label = saved.ReservedLabel
+	}
+	termInst = ExaminerInstance{
+		ID:                saved.InstanceID,
+		Label:             label,
+		State:             "ended",
+		Stopped:           saved.Stopped,
+		Offline:           saved.Offline,
+		Unconfirmed:       fex.Unconfirmed,
+		Price:             saved.Price,
+		DiskCost:          saved.DiskCost,
+		DiskCostUnknown:   saved.DiskCostUnknown,
+		TransferDollars:   saved.TransferDollars,
+		TransferEstimated: saved.TransferEstimated || saved.TransferDollars > 0,
+		Created:           saved.Created,
+		ObservedLiveAt:    fex.ObservedLiveAt,
+		StoppedAt:         saved.StoppedAt,
+		StoppedSeen:       saved.StoppedSeen,
+		ResumeAt:          saved.ResumeAt,
+		Segments:          cloneBillingSegments(saved.Segments),
+	}
+	termInst.setTransferState(saved.transferState())
+	return termInst, true
 }
 
 func (s examinerState) transferState() transferState {
@@ -803,12 +995,14 @@ func examinerBelongsToOwner(label, ownerID string) bool {
 	return ownerID != "" && strings.HasPrefix(label, examinerLabelPrefix+"-"+ownerID+"-")
 }
 
-func filterOwnedExaminers(insts []ExaminerInstance, ownerID, savedID, reservedLabel string) []ExaminerInstance {
+func filterOwnedExaminers(insts []ExaminerInstance, ownerID, savedID, reservedLabel string, unresolved []ExaminerInstance) []ExaminerInstance {
 	var out []ExaminerInstance
 	for _, inst := range insts {
+		_, inUnresolved := findUnresolved(unresolved, inst.ID)
 		if examinerBelongsToOwner(inst.Label, ownerID) ||
 			(savedID != "" && inst.ID == savedID) ||
-			(reservedLabel != "" && inst.Label == reservedLabel) {
+			(reservedLabel != "" && inst.Label == reservedLabel) ||
+			inUnresolved {
 			out = append(out, inst)
 		}
 	}
@@ -1038,8 +1232,13 @@ func snapshotFromStateWithDatedResolvedExtra(
 	seenLive := map[string]bool{}
 	if st.InstanceID != "" || st.PendingRent {
 		effID := st.InstanceID
-		if effID == "" && st.PendingRent && st.ReservedLabel != "" && resolveLabel != nil {
-			effID = resolveLabel(st.ReservedLabel)
+		if effID == "" && st.PendingRent && st.ReservedLabel != "" {
+			if resolveLabel != nil {
+				effID = resolveLabel(st.ReservedLabel)
+			}
+			if effID == "" {
+				effID = readFleetExaminerLabel(home, st.ReservedLabel)
+			}
 		}
 		if effID != "" && spentHasExaminer(home, effID) {
 			seenLive[effID] = true
@@ -1058,6 +1257,8 @@ func snapshotFromStateWithDatedResolvedExtra(
 			stoppedSeen := st.StoppedSeen
 			resumeAt := st.ResumeAt
 			segments := st.Segments
+			curHasHistory := st.hasBillingHistory()
+			curLatest := st.latestBillingTime()
 			transfer := nonNegMax(st.TransferDollars, 0)
 			transferEst := st.TransferEstimated || transfer > 0
 			ts := st.transferState()
@@ -1075,23 +1276,25 @@ func snapshotFromStateWithDatedResolvedExtra(
 					}
 					rate = higherValidRate(rate, u.Price)
 					diskCost = nonNegMax(diskCost, u.DiskCost)
-					if u.hasBillingHistory() && (!st.hasBillingHistory() || !st.latestBillingTime().After(u.latestBillingTime())) {
+					if u.hasBillingHistory() && (!curHasHistory || !curLatest.After(u.latestBillingTime())) {
 						obs = u.ObservedLiveAt
 						stopped = u.Stopped
 						offline = u.Offline
-						unconfirmed = u.Unconfirmed || (st.Unconfirmed && !u.latestBillingTime().After(st.latestBillingTime()))
+						unconfirmed = u.Unconfirmed || (unconfirmed && !u.latestBillingTime().After(curLatest))
 						stoppedAt = u.StoppedAt
 						stoppedSeen = u.StoppedSeen
 						resumeAt = u.ResumeAt
 						segments = u.Segments
 						diskCostUnknown = u.DiskCostUnknown && !validRate(diskCost) && !offline
+						curHasHistory = true
+						curLatest = u.latestBillingTime()
 					} else {
 						if validRate(diskCost) || offline {
 							diskCostUnknown = false
-						} else if !st.hasBillingHistory() && u.DiskCostUnknown {
+						} else if !curHasHistory && u.DiskCostUnknown {
 							diskCostUnknown = true
 						}
-						if u.Unconfirmed && !st.latestBillingTime().After(u.latestBillingTime()) {
+						if u.Unconfirmed && !curLatest.After(u.latestBillingTime()) {
 							unconfirmed = true
 						}
 						if u.ObservedLiveAt.After(obs) {
@@ -1116,10 +1319,12 @@ func snapshotFromStateWithDatedResolvedExtra(
 					diskCost = nonNegMax(diskCost, ex.DiskCost)
 					if ex.State == "ended" || ex.State == "gone" {
 						isTerminal = true
-						if !ex.ObservedLiveAt.IsZero() && !ex.ObservedLiveAt.After(now) {
+						if !ex.ObservedLiveAt.IsZero() && !ex.ObservedLiveAt.After(now) &&
+							(termEndAt.IsZero() || ex.ObservedLiveAt.Before(termEndAt)) {
 							termEndAt = ex.ObservedLiveAt
 						}
-						if ex.hasBillingHistory() && (!st.hasBillingHistory() || !st.latestBillingTime().After(ex.latestBillingTime())) {
+						if ex.hasBillingHistory() && (!curHasHistory || !curLatest.After(ex.latestBillingTime())) {
+							obs = ex.ObservedLiveAt
 							stopped = ex.Stopped
 							offline = ex.Offline
 							unconfirmed = ex.Unconfirmed
@@ -1127,32 +1332,66 @@ func snapshotFromStateWithDatedResolvedExtra(
 							stoppedSeen = ex.StoppedSeen
 							resumeAt = ex.ResumeAt
 							segments = ex.Segments
+							diskCostUnknown = ex.DiskCostUnknown && !validRate(diskCost) && !offline
+							curHasHistory = true
+							curLatest = ex.latestBillingTime()
 						}
-					} else if ex.State == "running" || ex.State == "starting" {
-						if stopped && !ex.Unconfirmed {
-							// Fresh live Vast listing shows the instance resumed running: override
-							// stale stopped/offline disk state immediately.
-							stopped = false
-							offline = false
-							unconfirmed = false
-							if ex.ObservedLiveAt.After(obs) {
-								obs = ex.ObservedLiveAt
-							}
-						} else if ex.ObservedLiveAt.After(obs) {
-							obs = ex.ObservedLiveAt
-						}
-					} else if ex.State == "stopped" && !ex.Unconfirmed && ex.hasBillingHistory() &&
-						(!st.hasBillingHistory() || !st.latestBillingTime().After(ex.latestBillingTime())) {
+					} else if ex.hasBillingHistory() && (!curHasHistory || !curLatest.After(ex.latestBillingTime())) {
+						obs = ex.ObservedLiveAt
 						stopped = ex.Stopped
 						offline = ex.Offline
-						unconfirmed = false
+						unconfirmed = ex.Unconfirmed
 						stoppedAt = ex.StoppedAt
 						stoppedSeen = ex.StoppedSeen
 						resumeAt = ex.ResumeAt
 						segments = ex.Segments
 						diskCostUnknown = ex.DiskCostUnknown && !validRate(diskCost) && !offline
-					} else if ex.Unconfirmed {
-						unconfirmed = true
+						if (ex.State == "running" || ex.State == "starting") && !ex.Unconfirmed {
+							stopped = false
+							offline = false
+							unconfirmed = false
+						}
+						curHasHistory = true
+						curLatest = ex.latestBillingTime()
+					} else {
+						if validRate(diskCost) || offline {
+							diskCostUnknown = false
+						} else if !curHasHistory && ex.DiskCostUnknown {
+							diskCostUnknown = true
+						}
+						exLatest := ex.latestBillingTime()
+						if (ex.State == "running" || ex.State == "starting") && !ex.Unconfirmed {
+							if exLatest.IsZero() || !curLatest.After(exLatest) {
+								if stopped {
+									// Fresh live Vast listing shows the instance resumed running: close
+									// any confirmed stopped/offline segment before resuming so confirmed
+									// offline/storage time is preserved.
+									resumeObs := ex.ObservedLiveAt
+									if resumeObs.IsZero() {
+										resumeObs = now
+									}
+									pod := examinerBillingPod(rate, diskCost, diskCostUnknown, created, obs, stopped, offline, stoppedAt, stoppedSeen, resumeAt, segments)
+									pod.markLiveAt(resumeObs, time.Time{})
+									stopped = pod.Stopped
+									offline = pod.Offline
+									unconfirmed = false
+									stoppedAt = pod.StoppedAt
+									stoppedSeen = pod.StoppedSeen
+									resumeAt = pod.ResumeAt
+									segments = pod.Segments
+									obs = pod.Alive
+									curHasHistory = true
+									curLatest = resumeObs
+								} else {
+									unconfirmed = false
+									if ex.ObservedLiveAt.After(obs) {
+										obs = ex.ObservedLiveAt
+									}
+								}
+							}
+						} else if ex.Unconfirmed && (!curHasHistory || exLatest.IsZero() || !curLatest.After(exLatest)) {
+							unconfirmed = true
+						}
 					}
 					startForMerge := created
 					if startForMerge.IsZero() {
@@ -2155,10 +2394,15 @@ func mergeExaminerInstance(prev, cur ExaminerInstance) ExaminerInstance {
 	if cur.Label == "" {
 		cur.Label = prev.Label
 	}
-	if cur.Created.IsZero() {
+	if !prev.Created.IsZero() && (cur.Created.IsZero() || prev.Created.Before(cur.Created)) {
 		cur.Created = prev.Created
 	}
 	cur.Price, cur.DiskCost = examinerObservedRate(prev.Price, prev.DiskCost, cur)
+	if cur.PartialRate && !prev.PartialRate && validRate(prev.Price) {
+		cur.PartialRate = false
+	}
+	prevTerm := (prev.State == "ended" || prev.State == "gone") && !prev.ObservedLiveAt.IsZero()
+	curTerm := cur.State == "ended" || cur.State == "gone"
 	curNewer := cur.hasBillingHistory() && (!prev.hasBillingHistory() || !prev.latestBillingTime().After(cur.latestBillingTime()))
 	if validRate(cur.DiskCost) || cur.Offline {
 		cur.DiskCostUnknown = false
@@ -2179,6 +2423,42 @@ func mergeExaminerInstance(prev, cur ExaminerInstance) ExaminerInstance {
 	cur.TransferDollars = est
 	cur.TransferEstimated = estFlag
 	cur.setTransferState(ts)
+	if prevTerm {
+		// Once a contract has a confirmed terminal observation timestamp, preserve terminal state
+		// and the earliest confirmed terminal end time instead of inflating on later polls or
+		// reverting to a stale non-terminal snapshot.
+		cur.State = "ended"
+		cur.Unconfirmed = false
+		if !curTerm || cur.ObservedLiveAt.IsZero() || prev.ObservedLiveAt.Before(cur.ObservedLiveAt) {
+			cur.ObservedLiveAt = prev.ObservedLiveAt
+			if prev.hasBillingHistory() {
+				cur.Stopped = prev.Stopped
+				cur.Offline = prev.Offline
+				cur.StoppedAt = prev.StoppedAt
+				cur.StoppedSeen = prev.StoppedSeen
+				cur.ResumeAt = prev.ResumeAt
+				cur.Segments = cloneBillingSegments(prev.Segments)
+			}
+		} else {
+			cur.Segments = cloneBillingSegments(cur.Segments)
+		}
+		return cur
+	}
+	if curTerm {
+		cur.State = "ended"
+		cur.Unconfirmed = false
+		if !cur.hasBillingHistory() && prev.hasBillingHistory() {
+			cur.Stopped = prev.Stopped
+			cur.Offline = prev.Offline
+			cur.StoppedAt = prev.StoppedAt
+			cur.StoppedSeen = prev.StoppedSeen
+			cur.ResumeAt = prev.ResumeAt
+			cur.Segments = cloneBillingSegments(prev.Segments)
+		} else {
+			cur.Segments = cloneBillingSegments(cur.Segments)
+		}
+		return cur
+	}
 	switch {
 	case cur.hasBillingHistory() && (!prev.hasBillingHistory() || !prev.latestBillingTime().After(cur.latestBillingTime())):
 		freshStatelessStop := len(cur.Segments) == 0 ||
@@ -2197,12 +2477,19 @@ func mergeExaminerInstance(prev, cur ExaminerInstance) ExaminerInstance {
 		} else {
 			cur.Segments = cloneBillingSegments(cur.Segments)
 		}
-	case prev.hasBillingHistory() && !cur.hasBillingHistory() && cur.State != "" && !cur.ObservedLiveAt.IsZero():
+	case prev.hasBillingHistory() && !cur.hasBillingHistory() && !cur.Unconfirmed && cur.State != "" && !cur.ObservedLiveAt.IsZero() && !prev.latestBillingTime().After(cur.ObservedLiveAt):
 		observeExaminerPoll(&prev, nil, &cur, cur.ObservedLiveAt)
 	case prev.hasBillingHistory():
 		cur.Stopped = prev.Stopped
 		cur.Offline = prev.Offline
-		cur.Unconfirmed = cur.Unconfirmed || prev.Unconfirmed
+		if prev.latestBillingTime().After(cur.latestBillingTime()) {
+			cur.Unconfirmed = prev.Unconfirmed
+			if prev.State != "" {
+				cur.State = prev.State
+			}
+		} else {
+			cur.Unconfirmed = cur.Unconfirmed || prev.Unconfirmed
+		}
 		cur.StoppedAt = prev.StoppedAt
 		cur.StoppedSeen = prev.StoppedSeen
 		cur.ResumeAt = prev.ResumeAt
@@ -3228,10 +3515,19 @@ func savedOrphanInstance(saved examinerState, prev []ExaminerInstance) ExaminerI
 	return inst
 }
 
-func (e *Examiner) noteSavedBilling(saved *examinerState, inst ExaminerInstance) {
+func (e *Examiner) noteSavedBilling(saved *examinerState, inst ExaminerInstance) bool {
 	if saved == nil {
-		return
+		return false
 	}
+	oldStopped := saved.Stopped
+	oldOffline := saved.Offline
+	oldUnconfirmed := saved.Unconfirmed
+	oldStoppedAt := saved.StoppedAt
+	oldStoppedSeen := saved.StoppedSeen
+	oldResumeAt := saved.ResumeAt
+	oldSegments := cloneBillingSegments(saved.Segments)
+	oldDiskCost := saved.DiskCost
+	oldDiskUnknown := saved.DiskCostUnknown
 	if inst.hasBillingHistory() && (!saved.hasBillingHistory() || !saved.latestBillingTime().After(inst.latestBillingTime())) {
 		saved.Stopped = inst.Stopped
 		saved.Offline = inst.Offline
@@ -3255,8 +3551,26 @@ func (e *Examiner) noteSavedBilling(saved *examinerState, inst ExaminerInstance)
 		saved.ObservedLiveAt = inst.ObservedLiveAt
 		saved.Unconfirmed = inst.Unconfirmed
 	}
+	changed := saved.Stopped != oldStopped ||
+		saved.Offline != oldOffline ||
+		saved.Unconfirmed != oldUnconfirmed ||
+		!saved.StoppedAt.Equal(oldStoppedAt) ||
+		!saved.StoppedSeen.Equal(oldStoppedSeen) ||
+		!saved.ResumeAt.Equal(oldResumeAt) ||
+		!billingSegmentsEqual(saved.Segments, oldSegments) ||
+		math.Abs(saved.DiskCost-oldDiskCost) > 1e-9 ||
+		saved.DiskCostUnknown != oldDiskUnknown
 	e.mu.Lock()
 	if e.state.InstanceID == saved.InstanceID && saved.InstanceID != "" {
+		eOldStopped := e.state.Stopped
+		eOldOffline := e.state.Offline
+		eOldUnconfirmed := e.state.Unconfirmed
+		eOldStoppedAt := e.state.StoppedAt
+		eOldStoppedSeen := e.state.StoppedSeen
+		eOldResumeAt := e.state.ResumeAt
+		eOldSegments := cloneBillingSegments(e.state.Segments)
+		eOldDiskCost := e.state.DiskCost
+		eOldDiskUnknown := e.state.DiskCostUnknown
 		if saved.hasBillingHistory() && (!e.state.hasBillingHistory() || !e.state.latestBillingTime().After(saved.latestBillingTime())) {
 			e.state.Stopped = saved.Stopped
 			e.state.Offline = saved.Offline
@@ -3280,8 +3594,56 @@ func (e *Examiner) noteSavedBilling(saved *examinerState, inst ExaminerInstance)
 			e.state.ObservedLiveAt = saved.ObservedLiveAt
 			e.state.Unconfirmed = saved.Unconfirmed
 		}
+		if e.state.Stopped != eOldStopped ||
+			e.state.Offline != eOldOffline ||
+			e.state.Unconfirmed != eOldUnconfirmed ||
+			!e.state.StoppedAt.Equal(eOldStoppedAt) ||
+			!e.state.StoppedSeen.Equal(eOldStoppedSeen) ||
+			!e.state.ResumeAt.Equal(eOldResumeAt) ||
+			!billingSegmentsEqual(e.state.Segments, eOldSegments) ||
+			math.Abs(e.state.DiskCost-eOldDiskCost) > 1e-9 ||
+			e.state.DiskCostUnknown != eOldDiskUnknown {
+			changed = true
+		}
 	}
 	e.mu.Unlock()
+	return changed
+}
+
+// syncSavedOmission propagates fleet.json-hydrated billing state (and marks Unconfirmed=true
+// whenever the contract was stopped/offline before a listing omission or outage) from local
+// saved into in-memory e.state and examiner.json so ActiveSnapshot and restarts stay consistent.
+func (e *Examiner) syncSavedOmission(saved *examinerState, logDeferred bool) {
+	if saved == nil || saved.InstanceID == "" || logDeferred || e.dryRun {
+		return
+	}
+	if saved.Stopped && !saved.Unconfirmed {
+		saved.Unconfirmed = true
+	}
+	inst := ExaminerInstance{
+		ID:                saved.InstanceID,
+		Label:             saved.ReservedLabel,
+		Price:             saved.Price,
+		DiskCost:          saved.DiskCost,
+		DiskCostUnknown:   saved.DiskCostUnknown,
+		TransferDollars:   saved.TransferDollars,
+		TransferEstimated: saved.TransferEstimated || saved.TransferDollars > 0,
+		Created:           saved.Created,
+		ObservedLiveAt:    saved.ObservedLiveAt,
+		Stopped:           saved.Stopped,
+		Offline:           saved.Offline,
+		Unconfirmed:       saved.Unconfirmed,
+		StoppedAt:         saved.StoppedAt,
+		StoppedSeen:       saved.StoppedSeen,
+		ResumeAt:          saved.ResumeAt,
+		Segments:          cloneBillingSegments(saved.Segments),
+	}
+	inst.setTransferState(saved.transferState())
+	billingChanged := e.noteSavedBilling(saved, inst)
+	priceChanged := e.noteSavedPrice(saved, inst)
+	if billingChanged || priceChanged {
+		_ = e.persistState(saved)
+	}
 }
 
 func (e *Examiner) noteSavedObservedLive(saved *examinerState, now time.Time) {
@@ -3366,15 +3728,18 @@ func (e *Examiner) noteSavedPrice(saved *examinerState, inst ExaminerInstance) b
 // listing outage never disables timeout or idle cleanup (including containers still pulling their
 // image before their in-container watchdog starts).
 func (e *Examiner) teardownKnownDueOnListErr(ctx context.Context, saved examinerState, allDue bool, now time.Time) {
+	fleetEx := readFleetExaminers(e.home)
+	saved.Unresolved = mergeFleetExaminersIntoUnresolved(saved.Unresolved, fleetEx)
+	savedTermInst, savedFleetTerm := mergeFleetExaminerIntoSaved(&saved, fleetEx[saved.InstanceID], now)
 	_, savedWasUnresolved := findUnresolved(saved.Unresolved, saved.InstanceID)
 	savedDue := saved.InstanceID != "" &&
 		(allDue || savedWasUnresolved || saved.Created.IsZero() || now.Sub(saved.Created) > e.cfg.Timeout || saved.APIKey == "" || saved.CertPEM == "")
 	if e.dryRun {
-		if savedDue {
+		if savedDue && !savedFleetTerm {
 			e.say("would end known due examiner GPU (machine %s) during listing outage", saved.InstanceID)
 		}
 		for _, u := range saved.Unresolved {
-			if u.ID != "" && u.ID != saved.InstanceID {
+			if u.ID != "" && u.ID != saved.InstanceID && u.State != "ended" && u.State != "gone" {
 				e.say("would end known unresolved examiner GPU (machine %s) during listing outage", u.ID)
 			}
 		}
@@ -3385,6 +3750,22 @@ func (e *Examiner) teardownKnownDueOnListErr(ctx context.Context, saved examiner
 	changedUnresolved := false
 	for _, u := range saved.Unresolved {
 		if u.ID == "" || u.ID == saved.InstanceID {
+			continue
+		}
+		if alreadyRetired, rerr := spentHasExaminerErr(e.home, u.ID); rerr == nil && alreadyRetired {
+			endedIDs[u.ID] = true
+			changedUnresolved = true
+			continue
+		}
+		if (u.State == "ended" || u.State == "gone") && !u.ObservedLiveAt.IsZero() && !u.ObservedLiveAt.After(now) {
+			rec := e.buildEndedFromInstance(u, u.Created, u.Price, u.ObservedLiveAt, "", "provider confirmed examiner destroyed")
+			if e.onSpent != nil {
+				if _, rerr := e.recordSpend(rec); rerr != nil {
+					e.queuePendingSpend(rec)
+				}
+			}
+			endedIDs[u.ID] = true
+			changedUnresolved = true
 			continue
 		}
 		if err := e.prov.EndExaminer(ctx, u.ID); err != nil {
@@ -3401,36 +3782,42 @@ func (e *Examiner) teardownKnownDueOnListErr(ctx context.Context, saved examiner
 		e.say("ended known unresolved examiner GPU (machine %s) during listing outage", u.ID)
 		_ = e.recordMissingInstance(u, "unresolved examiner ended during provider listing outage")
 	}
-	if savedDue {
-		if err := e.prov.EndExaminer(ctx, saved.InstanceID); err != nil {
-			e.proxyOffline()
-			e.mu.Lock()
-			if e.state.InstanceID == saved.InstanceID {
-				e.state.Unconfirmed = true
-			}
-			e.mu.Unlock()
-			keepUnresolved = append(keepUnresolved, savedOrphanInstance(saved, saved.Unresolved))
-			changedUnresolved = true
-			e.say("could not end known due examiner GPU (machine %s) during listing outage: %v", saved.InstanceID, err)
-		} else {
+	if saved.InstanceID != "" {
+		if alreadyRetired, rerr := spentHasExaminerErr(e.home, saved.InstanceID); rerr == nil && alreadyRetired {
 			endedIDs[saved.InstanceID] = true
 			changedUnresolved = true
-			why := "examiner ended during provider listing outage"
-			if !allDue && !saved.Created.IsZero() && now.Sub(saved.Created) > e.cfg.Timeout {
-				why = "timed-out examiner ended during provider listing outage"
-			}
-			e.say("ended known examiner GPU (machine %s) during listing outage", saved.InstanceID)
-			_ = e.recordMissingSaved(saved, why)
 			e.clearState()
+		} else if savedFleetTerm {
+			rec := e.buildEndedFromInstance(savedTermInst, saved.Created, saved.Price, savedTermInst.ObservedLiveAt, saved.RoundID, "provider confirmed examiner destroyed")
+			_, _ = e.recordClosingPending(&saved, rec, true, nil)
+			_ = e.flushPendingSpends()
+			endedIDs[saved.InstanceID] = true
+			changedUnresolved = true
+		} else if savedDue {
+			if err := e.prov.EndExaminer(ctx, saved.InstanceID); err != nil {
+				e.proxyOffline()
+				e.mu.Lock()
+				if e.state.InstanceID == saved.InstanceID {
+					e.state.Unconfirmed = true
+				}
+				e.mu.Unlock()
+				keepUnresolved = append(keepUnresolved, savedOrphanInstance(saved, saved.Unresolved))
+				changedUnresolved = true
+				e.say("could not end known due examiner GPU (machine %s) during listing outage: %v", saved.InstanceID, err)
+			} else {
+				endedIDs[saved.InstanceID] = true
+				changedUnresolved = true
+				why := "examiner ended during provider listing outage"
+				if !allDue && !saved.Created.IsZero() && now.Sub(saved.Created) > e.cfg.Timeout {
+					why = "timed-out examiner ended during provider listing outage"
+				}
+				e.say("ended known examiner GPU (machine %s) during listing outage", saved.InstanceID)
+				_ = e.recordMissingSaved(saved, why)
+				e.clearState()
+			}
+		} else {
+			e.syncSavedOmission(&saved, false)
 		}
-	} else if saved.InstanceID != "" && saved.Stopped && !saved.Unconfirmed {
-		e.mu.Lock()
-		if e.state.InstanceID == saved.InstanceID {
-			e.state.Unconfirmed = true
-		}
-		stCopy := e.cloneStateLocked()
-		e.mu.Unlock()
-		_ = e.saveState(&stCopy)
 	}
 	if changedUnresolved || len(endedIDs) > 0 {
 		e.setUnresolved(keepUnresolved)
@@ -3452,6 +3839,33 @@ func (e *Examiner) confirmMissingUnresolved(ctx context.Context, prevUnresolved,
 	ended = map[string]bool{}
 	for _, prev := range prevUnresolved {
 		if prev.ID == "" || prev.ID == skipID || listedIDs[prev.ID] {
+			continue
+		}
+		if alreadyRetired, rerr := spentHasExaminerErr(e.home, prev.ID); rerr == nil && alreadyRetired {
+			ended[prev.ID] = true
+			continue
+		}
+		now := e.now()
+		if (prev.State == "ended" || prev.State == "gone") && !prev.ObservedLiveAt.IsZero() && !prev.ObservedLiveAt.After(now) {
+			ended[prev.ID] = true
+			rec := e.buildEndedFromInstance(prev, prev.Created, prev.Price, prev.ObservedLiveAt, "", "provider confirmed examiner destroyed")
+			windowEnd := now
+			if rec.End.After(windowEnd) {
+				windowEnd = rec.End
+			}
+			d := rec.dollarsBetween(startOfDay(now), windowEnd)
+			if e.onSpent != nil {
+				wrote, rerr := e.recordSpend(rec)
+				if rerr != nil {
+					e.queuePendingSpend(rec)
+					if spendErr == nil {
+						spendErr = fmt.Errorf("recording examiner spend for %s: %w", prev.ID, rerr)
+					}
+				} else if !wrote {
+					d = 0
+				}
+			}
+			endedToday += d
 			continue
 		}
 		if err := e.prov.EndExaminer(ctx, prev.ID); err != nil {
@@ -3497,14 +3911,26 @@ func (e *Examiner) EnforceTimeout(ctx context.Context) error {
 		e.teardownKnownDueOnListErr(ctx, saved, false, e.now())
 		return fmt.Errorf("listing examiner instances for timeout check: %w", err)
 	}
-	owned := filterOwnedExaminers(insts, owner, saved.InstanceID, saved.ReservedLabel)
+	owned := filterOwnedExaminers(insts, owner, saved.InstanceID, saved.ReservedLabel, saved.Unresolved)
+	fleetExaminers := readFleetExaminers(e.home)
 	now := e.now()
+	saved.Unresolved = mergeFleetExaminersIntoUnresolved(saved.Unresolved, fleetExaminers)
+	mergeFleetExaminerIntoSaved(&saved, fleetExaminers[saved.InstanceID], now)
 	matchedReserved := false
 	for i := range owned {
 		var prevPtr *ExaminerInstance
 		if prev, ok := findUnresolved(saved.Unresolved, owned[i].ID); ok {
 			prevCopy := prev
 			prevPtr = &prevCopy
+		}
+		if fex := fleetExaminers[owned[i].ID]; fex != nil {
+			if prevPtr == nil {
+				cp := cloneExaminerInstance(*fex)
+				prevPtr = &cp
+			} else {
+				merged := mergeExaminerInstance(*prevPtr, *fex)
+				prevPtr = &merged
+			}
 		}
 		var savedPtr *examinerState
 		if saved.InstanceID != "" && owned[i].ID == saved.InstanceID {
@@ -3520,7 +3946,7 @@ func (e *Examiner) EnforceTimeout(ctx context.Context) error {
 			normalizeFreshExaminerTransfer(&owned[i], now)
 		}
 	}
-	if err := e.enforceOwnedTimeouts(ctx, owned, saved, now, false); err != nil && firstErr == nil {
+	if err := e.enforceOwnedTimeouts(ctx, owned, saved, now, false, fleetExaminers); err != nil && firstErr == nil {
 		firstErr = err
 	}
 	return firstErr
@@ -3531,10 +3957,12 @@ func (e *Examiner) EnforceTimeout(ctx context.Context) error {
 // leaving unexpired live instances untouched. Shared by EnforceTimeout and Reconcile's degraded
 // state-unavailable path so both enforce identical proxy teardown, missing-orphan confirmation,
 // and spend recording without ever clobbering an unreadable examiner.json on disk.
-func (e *Examiner) enforceOwnedTimeouts(ctx context.Context, owned []ExaminerInstance, saved examinerState, now time.Time, logDeferred bool) error {
+func (e *Examiner) enforceOwnedTimeouts(ctx context.Context, owned []ExaminerInstance, saved examinerState, now time.Time, logDeferred bool, fleetExaminers map[string]*ExaminerInstance) error {
 	var firstErr error
 	foundSaved := false
 	endedIDs := map[string]bool{}
+	saved.Unresolved = mergeFleetExaminersIntoUnresolved(saved.Unresolved, fleetExaminers)
+	savedTermInst, savedFleetTerm := mergeFleetExaminerIntoSaved(&saved, fleetExaminers[saved.InstanceID], now)
 	hadUnresolved := make(map[string]bool, len(saved.Unresolved))
 	for _, u := range saved.Unresolved {
 		hadUnresolved[u.ID] = true
@@ -3582,10 +4010,11 @@ func (e *Examiner) enforceOwnedTimeouts(ctx context.Context, owned []ExaminerIns
 		}
 		if inst.ID == saved.InstanceID {
 			foundSaved = true
-			e.noteSavedBilling(&saved, inst)
-			if e.noteSavedPrice(&saved, inst) && !logDeferred && !e.dryRun {
+			billingChanged := e.noteSavedBilling(&saved, inst)
+			priceChanged := e.noteSavedPrice(&saved, inst)
+			if (billingChanged || priceChanged) && !logDeferred && !e.dryRun {
 				if perr := e.persistState(&saved); perr != nil && firstErr == nil {
-					firstErr = fmt.Errorf("saving updated examiner.json price: %w", perr)
+					firstErr = fmt.Errorf("saving updated examiner.json state: %w", perr)
 				}
 			}
 		}
@@ -3670,25 +4099,53 @@ func (e *Examiner) enforceOwnedTimeouts(ctx context.Context, owned []ExaminerIns
 		if uSpendErr != nil && firstErr == nil {
 			firstErr = uSpendErr
 		}
-		if savedNeedsEnd {
-			if err := e.prov.EndExaminer(ctx, saved.InstanceID); err != nil {
-				e.proxyOffline()
-				failedEnds = append(failedEnds, savedOrphanInstance(saved, saved.Unresolved))
-				e.say("could not end missing timed-out examiner GPU (machine %s): %v", saved.InstanceID, err)
-				if firstErr == nil {
-					firstErr = fmt.Errorf("ending missing timed-out examiner GPU %s: %w", saved.InstanceID, err)
+		if !foundSaved && saved.InstanceID != "" {
+			if alreadyRetired, rerr := spentHasExaminerErr(e.home, saved.InstanceID); rerr == nil && alreadyRetired {
+				endedIDs[saved.InstanceID] = true
+				if !logDeferred {
+					e.clearState()
+				}
+			} else if savedFleetTerm {
+				endedIDs[saved.InstanceID] = true
+				rec := e.buildEndedFromInstance(savedTermInst, saved.Created, saved.Price, savedTermInst.ObservedLiveAt, saved.RoundID, "provider confirmed examiner destroyed")
+				if logDeferred {
+					if _, rerr := e.recordSpend(rec); rerr != nil && firstErr == nil {
+						firstErr = fmt.Errorf("recording destroyed examiner spend for %s: %w", saved.InstanceID, rerr)
+					}
+				} else {
+					if _, cerr := e.recordClosingPending(&saved, rec, true, nil); cerr != nil && firstErr == nil {
+						firstErr = cerr
+					}
+				}
+			} else if savedNeedsEnd {
+				if err := e.prov.EndExaminer(ctx, saved.InstanceID); err != nil {
+					e.proxyOffline()
+					failedEnds = append(failedEnds, savedOrphanInstance(saved, saved.Unresolved))
+					e.say("could not end missing timed-out examiner GPU (machine %s): %v", saved.InstanceID, err)
+					if firstErr == nil {
+						firstErr = fmt.Errorf("ending missing timed-out examiner GPU %s: %w", saved.InstanceID, err)
+					}
+				} else {
+					endedIDs[saved.InstanceID] = true
+					e.say("ended missing timed-out examiner GPU (machine %s): exceeded --examiner-timeout (%s)", saved.InstanceID, e.cfg.Timeout)
+					if rerr := e.recordMissingSaved(saved, "timed-out examiner confirmed ended after omission from provider listing"); rerr != nil && firstErr == nil {
+						firstErr = rerr
+					}
+					if !logDeferred {
+						e.clearState()
+					}
 				}
 			} else {
-				endedIDs[saved.InstanceID] = true
-				e.say("ended missing timed-out examiner GPU (machine %s): exceeded --examiner-timeout (%s)", saved.InstanceID, e.cfg.Timeout)
-				if rerr := e.recordMissingSaved(saved, "timed-out examiner confirmed ended after omission from provider listing"); rerr != nil && firstErr == nil {
-					firstErr = rerr
-				}
-				e.clearState()
+				e.syncSavedOmission(&saved, logDeferred)
+			}
+		}
+		if !logDeferred {
+			if ferr := e.flushPendingSpends(); ferr != nil && firstErr == nil {
+				firstErr = ferr
 			}
 		}
 		e.updateUnresolved(owned, endedIDs, failedEnds)
-	} else if savedNeedsEnd {
+	} else if savedNeedsEnd && !savedFleetTerm {
 		e.say("would end missing timed-out examiner GPU (machine %s): exceeded --examiner-timeout (%s)", saved.InstanceID, e.cfg.Timeout)
 	}
 	return firstErr
@@ -3774,7 +4231,10 @@ func (e *Examiner) syncDatedCharges(ctx context.Context, saved *examinerState, i
 	var err error
 	supportPersisted := false
 	if tcDetailed, ok := e.prov.(transferChargesDetailedLookup); ok {
-		if hasExaminerBillingSupported(e.home) {
+		if hasExaminerBillingSupported(e.home) || fleetLedgerHasVastBillingSupport(e.home) || spentHasVastDatedTransfer(e.home) {
+			e.chargesSupported.Store(true)
+		}
+		if cs, ok := e.prov.(interface{ ChargesSupported() bool }); ok && cs.ChargesSupported() {
 			e.chargesSupported.Store(true)
 		}
 		if saved != nil {
@@ -3795,6 +4255,9 @@ func (e *Examiner) syncDatedCharges(ctx context.Context, saved *examinerState, i
 			}
 		}
 		if e.chargesSupported.Load() {
+			if !e.dryRun && !hasExaminerBillingSupported(e.home) {
+				markExaminerBillingSupported(e.home)
+			}
 			if cs, ok := e.prov.(interface{ MarkChargesSupported() }); ok {
 				cs.MarkChargesSupported()
 			}
@@ -3940,9 +4403,13 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 		e.teardownKnownDueOnListErr(ctx, saved, needRound == "", e.now())
 		return fmt.Errorf("listing examiner instances: %w", err)
 	}
-	insts := filterOwnedExaminers(rawInsts, owner, saved.InstanceID, saved.ReservedLabel)
+	insts := filterOwnedExaminers(rawInsts, owner, saved.InstanceID, saved.ReservedLabel, saved.Unresolved)
+	fleetExaminers := readFleetExaminers(e.home)
 	now := e.now()
 	listedAt := now
+	prevUnresolved = mergeFleetExaminersIntoUnresolved(prevUnresolved, fleetExaminers)
+	saved.Unresolved = cloneExaminerInstances(prevUnresolved)
+	savedTermInst, savedFleetTerm := mergeFleetExaminerIntoSaved(&saved, fleetExaminers[saved.InstanceID], now)
 	listedIDs := make(map[string]bool, len(insts))
 	hadUnresolved := make(map[string]bool, len(prevUnresolved))
 	for _, u := range prevUnresolved {
@@ -3954,6 +4421,15 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 		if prev, ok := findUnresolved(prevUnresolved, insts[i].ID); ok {
 			prevCopy := prev
 			prevPtr = &prevCopy
+		}
+		if fex := fleetExaminers[insts[i].ID]; fex != nil {
+			if prevPtr == nil {
+				cp := cloneExaminerInstance(*fex)
+				prevPtr = &cp
+			} else {
+				merged := mergeExaminerInstance(*prevPtr, *fex)
+				prevPtr = &merged
+			}
 		}
 		var savedPtr *examinerState
 		if saved.InstanceID != "" && insts[i].ID == saved.InstanceID {
@@ -3985,6 +4461,37 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 		}
 		for _, prev := range prevU {
 			if prev.ID == "" || prev.ID == skipID || lIDs[prev.ID] {
+				continue
+			}
+			if alreadyRetired, rerr := spentHasExaminerErr(e.home, prev.ID); rerr == nil && alreadyRetired {
+				if saved.InstanceID == "" && saved.PendingRent && saved.ReservedLabel != "" && prev.Label == saved.ReservedLabel {
+					endedReserved = true
+					wasReady, wasUpstream = false, ""
+				}
+				continue
+			}
+			if (prev.State == "ended" || prev.State == "gone") && !prev.ObservedLiveAt.IsZero() && !prev.ObservedLiveAt.After(now) {
+				endedAt := prev.ObservedLiveAt
+				matchesReserved := saved.InstanceID == "" && saved.PendingRent && saved.ReservedLabel != "" && prev.Label == saved.ReservedLabel
+				var fallbackStart time.Time
+				fallbackPrice := 0.0
+				rid := ""
+				if matchesReserved {
+					fallbackStart = saved.Created
+					fallbackPrice, _ = examinerObservedRate(saved.Price, saved.DiskCost, prev)
+					mergeSavedTransferIntoInstance(saved, &prev, endedAt)
+					rid = saved.RoundID
+					endedReserved = true
+				}
+				rec := e.buildEndedFromInstance(prev, fallbackStart, fallbackPrice, endedAt, rid, "provider confirmed examiner destroyed")
+				flushed, cerr := e.recordClosingPending(&saved, rec, matchesReserved, loadErr)
+				if cerr != nil && ckptErr == nil {
+					ckptErr = cerr
+				}
+				if matchesReserved {
+					wasReady, wasUpstream = false, ""
+				}
+				ended = append(ended, endedRecord{rec: rec, endedAt: endedAt, flushedToJournal: flushed})
 				continue
 			}
 			if err := e.prov.EndExaminer(ctx, prev.ID); err != nil {
@@ -4020,6 +4527,32 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 			ended = append(ended, endedRecord{rec: rec, endedAt: endedAt, flushedToJournal: flushed})
 		}
 		return still, ended, endedReserved, endErr, ckptErr
+	}
+	retireMappedPendingRent := func() (ended []endedRecord, retired bool, ckptErr error) {
+		if saved.InstanceID != "" || !saved.PendingRent || saved.ReservedLabel == "" {
+			return nil, false, nil
+		}
+		mappedID := readFleetExaminerLabel(e.home, saved.ReservedLabel)
+		if mappedID == "" || listedIDs[mappedID] {
+			return nil, false, nil
+		}
+		if alreadyRetired, rerr := spentHasExaminerErr(e.home, mappedID); rerr == nil && alreadyRetired {
+			e.clearState()
+			saved.InstanceID, saved.PendingRent, saved.ReservedLabel = "", false, ""
+			wasReady, wasUpstream = false, ""
+			return nil, true, nil
+		}
+		if fex := fleetExaminers[mappedID]; fex != nil && (fex.State == "ended" || fex.State == "gone") && !fex.ObservedLiveAt.IsZero() && !fex.ObservedLiveAt.After(now) {
+			termInst := cloneExaminerInstance(*fex)
+			endedAt := termInst.ObservedLiveAt
+			fallbackPrice, _ := examinerObservedRate(saved.Price, saved.DiskCost, termInst)
+			mergeSavedTransferIntoInstance(saved, &termInst, endedAt)
+			rec := e.buildEndedFromInstance(termInst, saved.Created, fallbackPrice, endedAt, saved.RoundID, "provider confirmed examiner destroyed")
+			flushed, cerr := e.recordClosingPending(&saved, rec, true, loadErr)
+			wasReady, wasUpstream = false, ""
+			return []endedRecord{{rec: rec, endedAt: endedAt, flushedToJournal: flushed}}, true, cerr
+		}
+		return nil, false, nil
 	}
 	reconcilePostTeardownBilling := func(ended []endedRecord, failed []ExaminerInstance, activeInst *ExaminerInstance) (stateChanged bool, syncErr error, billingNow time.Time) {
 		billingNow = e.now()
@@ -4168,7 +4701,7 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 			endedQueue = append(endedQueue, endedRecord{rec: rec, endedAt: endedAt, flushedToJournal: flushed})
 		}
 		if e.dryRun {
-			if saved.InstanceID != "" && !listedIDs[saved.InstanceID] {
+			if saved.InstanceID != "" && !listedIDs[saved.InstanceID] && !savedFleetTerm && !spentHasExaminer(e.home, saved.InstanceID) {
 				e.say("would end missing examiner GPU (machine %s): no open round needs an exam", saved.InstanceID)
 			}
 			return loadErr
@@ -4186,7 +4719,22 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 			firstEndErr = uEndErr
 		}
 		if saved.InstanceID != "" && !endedSaved && !listedIDs[saved.InstanceID] {
-			if err := e.prov.EndExaminer(ctx, saved.InstanceID); err != nil {
+			if alreadyRetired, rerr := spentHasExaminerErr(e.home, saved.InstanceID); rerr == nil && alreadyRetired {
+				e.clearState()
+				saved.InstanceID, saved.PendingRent, saved.ReservedLabel = "", false, ""
+				wasReady, wasUpstream = false, ""
+				endedSaved = true
+			} else if savedFleetTerm {
+				endedAt := savedTermInst.ObservedLiveAt
+				rec := e.buildEndedFromInstance(savedTermInst, saved.Created, saved.Price, endedAt, saved.RoundID, "provider confirmed examiner destroyed")
+				flushed, cerr := e.recordClosingPending(&saved, rec, true, loadErr)
+				if cerr != nil && spendErr == nil {
+					spendErr = cerr
+				}
+				wasReady, wasUpstream = false, ""
+				endedSaved = true
+				endedQueue = append(endedQueue, endedRecord{rec: rec, endedAt: endedAt, flushedToJournal: flushed})
+			} else if err := e.prov.EndExaminer(ctx, saved.InstanceID); err != nil {
 				failedEnds = append(failedEnds, savedOrphanInstance(saved, prevUnresolved))
 				e.say("could not end missing examiner GPU (machine %s): %v", saved.InstanceID, err)
 				if firstEndErr == nil {
@@ -4203,6 +4751,16 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 				endedSaved = true
 				endedQueue = append(endedQueue, endedRecord{rec: rec, endedAt: endedAt, flushedToJournal: flushed})
 			}
+		}
+		if !endedSaved {
+			endedPending, retiredPending, pCkptErr := retireMappedPendingRent()
+			if retiredPending {
+				endedSaved = true
+			}
+			if pCkptErr != nil && spendErr == nil {
+				spendErr = pCkptErr
+			}
+			endedQueue = append(endedQueue, endedPending...)
 		}
 		// Reconcile dated billing AFTER all DELETE calls and durable PendingSpends checkpoints.
 		if len(endedQueue) > 0 || len(failedEnds) > 0 || saved.InstanceID != "" || len(saved.PendingSpends) > 0 {
@@ -4245,7 +4803,7 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 	// degraded controller never destroys the active round's examiner; independently established
 	// timeout expiry, missing-orphan confirmation, and proxy teardown still proceed.
 	if loadErr != nil {
-		if timeoutErr := e.enforceOwnedTimeouts(ctx, insts, saved, now, true); timeoutErr != nil {
+		if timeoutErr := e.enforceOwnedTimeouts(ctx, insts, saved, now, true, fleetExaminers); timeoutErr != nil {
 			_ = e.flushPendingSpends()
 			return timeoutErr
 		}
@@ -4288,10 +4846,11 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 			saved.CertPEM != "" &&
 			active == nil
 		if keep {
-			e.noteSavedBilling(&saved, inst)
-			if e.noteSavedPrice(&saved, inst) && !e.dryRun {
+			billingChanged := e.noteSavedBilling(&saved, inst)
+			priceChanged := e.noteSavedPrice(&saved, inst)
+			if (billingChanged || priceChanged) && !e.dryRun {
 				if err := e.persistState(&saved); err != nil && spendErr == nil {
-					spendErr = fmt.Errorf("saving updated examiner.json price: %w", err)
+					spendErr = fmt.Errorf("saving updated examiner.json state: %w", err)
 				}
 			}
 			created := saved.Created
@@ -4449,6 +5008,16 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 				saved.InstanceID, saved.PendingRent, saved.ReservedLabel = "", false, ""
 				wasReady, wasUpstream = false, ""
 				endedSaved = true
+			} else if savedFleetTerm {
+				endedAt := savedTermInst.ObservedLiveAt
+				rec := e.buildEndedFromInstance(savedTermInst, saved.Created, saved.Price, endedAt, saved.RoundID, "provider confirmed examiner destroyed")
+				flushed, cerr := e.recordClosingPending(&saved, rec, true, loadErr)
+				if cerr != nil && spendErr == nil {
+					spendErr = cerr
+				}
+				wasReady, wasUpstream = false, ""
+				endedSaved = true
+				endedQueue = append(endedQueue, endedRecord{rec: rec, endedAt: endedAt, flushedToJournal: flushed})
 			} else {
 				// Never clear a healthy acknowledged contract or record terminal spend on a single
 				// missing provider listing (eventual consistency or delayed label visibility).
@@ -4485,18 +5054,20 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 					}
 				} else {
 					missingSavedHeld = true
-					if saved.Stopped && !saved.Unconfirmed {
-						saved.Unconfirmed = true
-						e.mu.Lock()
-						if e.state.InstanceID == saved.InstanceID {
-							e.state.Unconfirmed = true
-						}
-						e.mu.Unlock()
-						_ = e.persistState(&saved)
-					}
+					e.syncSavedOmission(&saved, loadErr != nil)
 					e.say("examiner GPU %s omitted from provider listing; keeping reservation until it reappears or terminates", saved.InstanceID)
 				}
 			}
+		}
+		if !endedSaved {
+			endedPending, retiredPending, pCkptErr := retireMappedPendingRent()
+			if retiredPending {
+				endedSaved = true
+			}
+			if pCkptErr != nil && spendErr == nil {
+				spendErr = pCkptErr
+			}
+			endedQueue = append(endedQueue, endedPending...)
 		}
 	}
 
@@ -4760,7 +5331,7 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 			listedAt = at
 			lastExLive = 0
 			lastExHourly = 0
-			for _, ex := range filterOwnedExaminers(freshRaw, owner, saved.InstanceID, saved.ReservedLabel) {
+			for _, ex := range filterOwnedExaminers(freshRaw, owner, saved.InstanceID, saved.ReservedLabel, saved.Unresolved) {
 				if ex.State == "gone" || ex.State == "ended" || justEndedIDs[ex.ID] || spentHasExaminer(e.home, ex.ID) {
 					continue
 				}
@@ -5417,7 +5988,7 @@ func (e *Examiner) ProbeIfBooting(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	for _, inst := range filterOwnedExaminers(rawInsts, owner, saved.InstanceID, saved.ReservedLabel) {
+	for _, inst := range filterOwnedExaminers(rawInsts, owner, saved.InstanceID, saved.ReservedLabel, saved.Unresolved) {
 		if inst.ID == saved.InstanceID && examinerStateUsable(inst.State) {
 			e.noteSavedPrice(&saved, inst)
 		}
@@ -5485,6 +6056,7 @@ func resolvePendingExaminer(
 		return nil
 	}
 	now := nowFn()
+	fleetEx := readFleetExaminers(home)
 	clearActiveInstance := func(target *examinerState) {
 		target.InstanceID = ""
 		target.PendingRent = false
@@ -5510,6 +6082,9 @@ func resolvePendingExaminer(
 		target.Segments = nil
 	}
 	refreshUnresolved := func(u *ExaminerInstance, listedByID map[string]ExaminerInstance, listOK bool) {
+		if fex := fleetEx[u.ID]; fex != nil {
+			*u = mergeExaminerInstance(*u, *fex)
+		}
 		var savedPtr *examinerState
 		if u.ID == st.InstanceID {
 			savedPtr = st
@@ -5534,10 +6109,20 @@ func resolvePendingExaminer(
 				return
 			}
 		}
-		u.Unconfirmed = true
+		if u.State != "ended" && u.State != "gone" {
+			u.Unconfirmed = true
+		}
 	}
 	endUnresolved := func(u *ExaminerInstance, roundID, why string, next *examinerState) (ended bool, endErr, spendErr error) {
-		if err := prov.EndExaminer(ctx, u.ID); err != nil {
+		if alreadyRetired, rerr := spentHasExaminerErr(home, u.ID); rerr == nil && alreadyRetired {
+			say("unresolved examiner GPU (machine %s) already retired in spend log", u.ID)
+			return true, nil, nil
+		}
+		frozenTerm := (u.State == "ended" || u.State == "gone") && !u.ObservedLiveAt.IsZero() && !u.ObservedLiveAt.After(now)
+		endAt := now
+		if frozenTerm {
+			endAt = u.ObservedLiveAt
+		} else if err := prov.EndExaminer(ctx, u.ID); err != nil {
 			if !u.Stopped {
 				u.ObservedLiveAt = now
 			}
@@ -5549,8 +6134,8 @@ func resolvePendingExaminer(
 		if start.IsZero() {
 			start = st.Created
 		}
-		if start.IsZero() || start.After(now) {
-			start = now
+		if start.IsZero() || start.After(endAt) {
+			start = endAt
 		}
 		transfer := nonNegMax(u.TransferDollars, 0)
 		transferEst := u.TransferEstimated || transfer > 0
@@ -5562,7 +6147,7 @@ func resolvePendingExaminer(
 			transfer, transferEst, ts, _ = mergeExaminerTransfer(
 				st.TransferDollars, st.TransferEstimated, st.transferState(),
 				transfer, transferEst, ts,
-				u.State, start, now,
+				u.State, start, endAt,
 			)
 		} else if u.State == "starting" {
 			ts.clearUnconfirmedZero(transferEst)
@@ -5576,22 +6161,22 @@ func resolvePendingExaminer(
 		}
 		rec := podRecord{
 			ID: u.ID, Market: "vast", Handle: "examiner", GPU: "RTX 5090",
-			Cost: price, DiskCost: max(0, diskCost), DiskCostUnknown: u.DiskCostUnknown && !validRate(diskCost),
+			Cost: price, DiskCost: max(0, diskCost), DiskCostUnknown: u.DiskCostUnknown && !validRate(diskCost) && !u.Offline,
 			FixedCost: transfer, FixedCostEstimated: transferEst || transfer > 0, Start: start, Alive: alive,
 			Stopped: u.Stopped, Offline: u.Offline, StoppedAt: u.StoppedAt, StoppedSeen: u.StoppedSeen,
-			ResumeAt: u.ResumeAt, Segments: cloneBillingSegments(u.Segments), End: now,
+			ResumeAt: u.ResumeAt, Segments: cloneBillingSegments(u.Segments), End: endAt,
 			For: "examiner", Round: roundID, Why: why,
 		}
 		if rec.Stopped {
-			if !examinerStopConfirmed(rec.Stopped, u.Unconfirmed, rec.StoppedSeen, now) {
-				rec.markLiveAt(now, time.Time{})
+			if !examinerStopConfirmed(rec.Stopped, u.Unconfirmed, rec.StoppedSeen, endAt) {
+				rec.markLiveAt(endAt, time.Time{})
 			} else {
-				rec.markStoppedStateAt(now, time.Time{}, rec.Offline)
+				rec.markStoppedStateAt(endAt, time.Time{}, rec.Offline)
 			}
 		} else {
-			rec.Alive = now
+			rec.Alive = endAt
 		}
-		rec.End = now
+		rec.End = endAt
 		rec.setTransferState(ts)
 		if onSpent != nil && !spentHasExaminer(home, u.ID) {
 			if serr := onSpent(rec); serr != nil {
@@ -5599,7 +6184,11 @@ func resolvePendingExaminer(
 				spendErr = fmt.Errorf("recording ended examiner spend: %w", serr)
 			}
 		}
-		say("ended unresolved examiner GPU (machine %s)", u.ID)
+		if frozenTerm {
+			say("retired destroyed unresolved examiner GPU (machine %s)", u.ID)
+		} else {
+			say("ended unresolved examiner GPU (machine %s)", u.ID)
+		}
 		return true, nil, spendErr
 	}
 	if !hasPending {
@@ -5671,6 +6260,55 @@ func resolvePendingExaminer(
 			matches = append(matches, rawInsts[i])
 		}
 	}
+	retirePendingMatch := func(match ExaminerInstance, why string, next *examinerState) error {
+		endAt := now
+		if (match.State == "ended" || match.State == "gone") && !match.ObservedLiveAt.IsZero() && !match.ObservedLiveAt.After(now) {
+			endAt = match.ObservedLiveAt
+		}
+		price, diskCost := examinerObservedRate(st.Price, st.DiskCost, match)
+		start := match.Created
+		if start.IsZero() {
+			start = st.Created
+		}
+		if start.IsZero() || start.After(endAt) {
+			start = endAt
+		}
+		transfer, transferEst, ts, _ := mergeExaminerTransfer(
+			st.TransferDollars, st.TransferEstimated, st.transferState(),
+			match.TransferDollars, match.TransferEstimated, match.transferState(),
+			match.State, start, endAt,
+		)
+		alive := match.ObservedLiveAt
+		if alive.IsZero() || alive.Before(start) {
+			alive = start
+		}
+		rec := podRecord{
+			ID: match.ID, Market: "vast", Handle: "examiner", GPU: "RTX 5090",
+			Cost: price, DiskCost: max(0, diskCost), DiskCostUnknown: match.DiskCostUnknown && !validRate(diskCost) && !match.Offline,
+			FixedCost: transfer, FixedCostEstimated: transferEst || transfer > 0, Start: start, Alive: alive,
+			Stopped: match.Stopped, Offline: match.Offline, StoppedAt: match.StoppedAt, StoppedSeen: match.StoppedSeen,
+			ResumeAt: match.ResumeAt, Segments: cloneBillingSegments(match.Segments), End: endAt,
+			For: "examiner", Round: st.RoundID, Why: why,
+		}
+		if rec.Stopped {
+			if !examinerStopConfirmed(rec.Stopped, match.Unconfirmed, rec.StoppedSeen, endAt) {
+				rec.markLiveAt(endAt, time.Time{})
+			} else {
+				rec.markStoppedStateAt(endAt, time.Time{}, rec.Offline)
+			}
+		} else {
+			rec.Alive = endAt
+		}
+		rec.End = endAt
+		rec.setTransferState(ts)
+		if onSpent != nil && !spentHasExaminer(home, match.ID) {
+			if serr := onSpent(rec); serr != nil {
+				next.PendingSpends = mergePendingSpends(next.PendingSpends, []podRecord{rec})
+				return fmt.Errorf("recording ended examiner spend: %w", serr)
+			}
+		}
+		return nil
+	}
 	if len(matches) > 0 {
 		if clearLabel != "" {
 			return fmt.Errorf("refusing --clear %q: Vast.ai lists %d matching examiner instance(s) (first: %s); run `stet-cloud examiner resolve` to adopt or `--end` to terminate", clearLabel, len(matches), matches[0].ID)
@@ -5698,63 +6336,37 @@ func resolvePendingExaminer(
 					prevCopy := prev
 					prevPtr = &prevCopy
 				}
-				observeExaminerPoll(prevPtr, st, &match, now)
-				if err := prov.EndExaminer(ctx, match.ID); err != nil {
-					u := match
-					if u.Created.IsZero() {
-						u.Created = st.Created
-					}
-					u.Price, u.DiskCost = examinerObservedRate(st.Price, st.DiskCost, u)
-					mergeSavedTransferIntoInstance(*st, &u, now)
-					failedEnds = append(failedEnds, u)
-					if firstEndErr == nil {
-						firstEndErr = fmt.Errorf("ending examiner GPU %s for reservation: %w", match.ID, err)
-					}
-					continue
-				}
-				price, diskCost := examinerObservedRate(st.Price, st.DiskCost, match)
-				start := match.Created
-				if start.IsZero() {
-					start = st.Created
-				}
-				if start.IsZero() || start.After(now) {
-					start = now
-				}
-				transfer, transferEst, ts, _ := mergeExaminerTransfer(
-					st.TransferDollars, st.TransferEstimated, st.transferState(),
-					match.TransferDollars, match.TransferEstimated, match.transferState(),
-					match.State, start, now,
-				)
-				alive := match.ObservedLiveAt
-				if alive.IsZero() || alive.Before(start) {
-					alive = start
-				}
-				rec := podRecord{
-					ID: match.ID, Market: "vast", Handle: "examiner", GPU: "RTX 5090",
-					Cost: price, DiskCost: max(0, diskCost), DiskCostUnknown: match.DiskCostUnknown && !validRate(diskCost),
-					FixedCost: transfer, FixedCostEstimated: transferEst || transfer > 0, Start: start, Alive: alive,
-					Stopped: match.Stopped, Offline: match.Offline, StoppedAt: match.StoppedAt, StoppedSeen: match.StoppedSeen,
-					ResumeAt: match.ResumeAt, Segments: cloneBillingSegments(match.Segments), End: now,
-					For: "examiner", Round: st.RoundID, Why: "resolved pending examiner reservation (--end)",
-				}
-				if rec.Stopped {
-					if !examinerStopConfirmed(rec.Stopped, match.Unconfirmed, rec.StoppedSeen, now) {
-						rec.markLiveAt(now, time.Time{})
+				if fex := fleetEx[match.ID]; fex != nil {
+					if prevPtr == nil {
+						cp := cloneExaminerInstance(*fex)
+						prevPtr = &cp
 					} else {
-						rec.markStoppedStateAt(now, time.Time{}, rec.Offline)
+						merged := mergeExaminerInstance(*prevPtr, *fex)
+						prevPtr = &merged
 					}
-				} else {
-					rec.Alive = now
 				}
-				rec.End = now
-				rec.setTransferState(ts)
-				if onSpent != nil && !spentHasExaminer(home, match.ID) {
-					if serr := onSpent(rec); serr != nil {
-						next.PendingSpends = mergePendingSpends(next.PendingSpends, []podRecord{rec})
-						if spendErr == nil {
-							spendErr = fmt.Errorf("recording ended examiner spend: %w", serr)
+				observeExaminerPoll(prevPtr, st, &match, now)
+				if prevPtr != nil {
+					match = mergeExaminerInstance(*prevPtr, match)
+				}
+				frozenTerm := (match.State == "ended" || match.State == "gone") && !match.ObservedLiveAt.IsZero() && !match.ObservedLiveAt.After(now)
+				if !frozenTerm {
+					if err := prov.EndExaminer(ctx, match.ID); err != nil {
+						u := match
+						if u.Created.IsZero() {
+							u.Created = st.Created
 						}
+						u.Price, u.DiskCost = examinerObservedRate(st.Price, st.DiskCost, u)
+						mergeSavedTransferIntoInstance(*st, &u, now)
+						failedEnds = append(failedEnds, u)
+						if firstEndErr == nil {
+							firstEndErr = fmt.Errorf("ending examiner GPU %s for reservation: %w", match.ID, err)
+						}
+						continue
 					}
+				}
+				if serr := retirePendingMatch(match, "resolved pending examiner reservation (--end)", &next); serr != nil && spendErr == nil {
+					spendErr = serr
 				}
 				say("ended examiner GPU (machine %s) for reservation %s", match.ID, st.ReservedLabel)
 			}
@@ -5789,25 +6401,68 @@ func resolvePendingExaminer(
 			}
 			return spendErr
 		}
-		// Adopt mode: prefer a usable (running/starting) match over any stopped or unknown duplicate;
-		// any remaining duplicates will be terminated as strays on the next Reconcile tick.
+		// Adopt mode: prefer a usable (running/starting) match first, then any non-terminal match
+		// over a destroyed/ended duplicate; any remaining duplicates are ended on next Reconcile.
 		match := matches[0]
+		foundUsable := false
 		for _, cand := range matches {
 			if examinerStateUsable(cand.State) {
 				match = cand
+				foundUsable = true
 				break
 			}
 		}
-		if dryRun {
-			say("would adopt examiner GPU (machine %s, state %s) for reservation %s", match.ID, match.State, st.ReservedLabel)
-			return nil
+		if !foundUsable {
+			for _, cand := range matches {
+				if cand.State != "ended" && cand.State != "gone" {
+					match = cand
+					break
+				}
+			}
 		}
 		var prevPtr *ExaminerInstance
 		if prev, ok := findUnresolved(st.Unresolved, match.ID); ok {
 			prevCopy := prev
 			prevPtr = &prevCopy
 		}
+		if fex := fleetEx[match.ID]; fex != nil {
+			if prevPtr == nil {
+				cp := cloneExaminerInstance(*fex)
+				prevPtr = &cp
+			} else {
+				merged := mergeExaminerInstance(*prevPtr, *fex)
+				prevPtr = &merged
+			}
+		}
 		observeExaminerPoll(prevPtr, st, &match, now)
+		if prevPtr != nil {
+			match = mergeExaminerInstance(*prevPtr, match)
+		}
+		if match.State == "ended" || match.State == "gone" {
+			if dryRun {
+				say("would retire destroyed examiner GPU (machine %s) for reservation %s", match.ID, st.ReservedLabel)
+				return nil
+			}
+			label := st.ReservedLabel
+			next := examinerState{
+				PendingSpends: append([]podRecord(nil), st.PendingSpends...),
+			}
+			for _, u := range st.Unresolved {
+				if u.ID != "" && u.ID != match.ID {
+					next.Unresolved = append(next.Unresolved, u)
+				}
+			}
+			spendErr := retirePendingMatch(match, "provider confirmed pending examiner destroyed", &next)
+			if werr := writeExaminerState(home, &next); werr != nil {
+				return fmt.Errorf("updating examiner.json after retiring %s: %w", label, werr)
+			}
+			say("retired destroyed examiner GPU (machine %s) for reservation %s", match.ID, label)
+			return spendErr
+		}
+		if dryRun {
+			say("would adopt examiner GPU (machine %s, state %s) for reservation %s", match.ID, match.State, st.ReservedLabel)
+			return nil
+		}
 		label := st.ReservedLabel
 		st.InstanceID = match.ID
 		st.PendingRent = false
@@ -5839,6 +6494,85 @@ func resolvePendingExaminer(
 		}
 		say("confirmed examiner GPU (machine %s, state %s) for reservation %s: adopted into examiner.json", match.ID, match.State, label)
 		return nil
+	}
+	if clearLabel != "" && clearLabel != st.ReservedLabel {
+		return fmt.Errorf("--clear %q does not match pending examiner reservation %q; keeping reservation", clearLabel, st.ReservedLabel)
+	}
+	// Check whether worker/status CLI already mapped st.ReservedLabel -> ID in fleet.json and
+	// retired it to spent.jsonl (or froze its terminal observation in l.Examiners): reconcile
+	// cleanly instead of deadlocking or discarding terminal spend under --clear.
+	if mappedID := readFleetExaminerLabel(home, st.ReservedLabel); mappedID != "" {
+		alreadyRetired, rerr := spentHasExaminerErr(home, mappedID)
+		fex := fleetEx[mappedID]
+		frozenTerm := fex != nil && (fex.State == "ended" || fex.State == "gone") && !fex.ObservedLiveAt.IsZero() && !fex.ObservedLiveAt.After(now)
+		if (rerr == nil && alreadyRetired) || frozenTerm {
+			if dryRun {
+				if frozenTerm && !(rerr == nil && alreadyRetired) {
+					say("would retire destroyed examiner GPU (machine %s) for reservation %s", mappedID, st.ReservedLabel)
+				} else {
+					say("would clear already-retired pending examiner reservation %s (machine %s)", st.ReservedLabel, mappedID)
+				}
+				if end {
+					for _, u := range st.Unresolved {
+						if u.ID != "" && u.ID != mappedID {
+							say("would retry ending unresolved examiner GPU (machine %s)", u.ID)
+						}
+					}
+				}
+				return nil
+			}
+			label := st.ReservedLabel
+			next := examinerState{
+				PendingSpends: append([]podRecord(nil), st.PendingSpends...),
+			}
+			var firstEndErr, spendErr error
+			if frozenTerm && !(rerr == nil && alreadyRetired) {
+				termInst := cloneExaminerInstance(*fex)
+				if u, ok := findUnresolved(st.Unresolved, mappedID); ok {
+					termInst = mergeExaminerInstance(u, termInst)
+				}
+				if serr := retirePendingMatch(termInst, "provider confirmed pending examiner destroyed", &next); serr != nil {
+					spendErr = serr
+				}
+			}
+			if end {
+				for i := range st.Unresolved {
+					u := st.Unresolved[i]
+					if u.ID == "" || u.ID == mappedID {
+						continue
+					}
+					refreshUnresolved(&u, listedByID, true)
+					ok, eErr, sErr := endUnresolved(&u, st.RoundID, "resolved unresolved examiner teardown (--end)", &next)
+					if !ok {
+						next.Unresolved = append(next.Unresolved, u)
+						if firstEndErr == nil {
+							firstEndErr = eErr
+						}
+					}
+					if sErr != nil && spendErr == nil {
+						spendErr = sErr
+					}
+				}
+			} else {
+				for _, u := range st.Unresolved {
+					if u.ID != "" && u.ID != mappedID {
+						next.Unresolved = append(next.Unresolved, u)
+					}
+				}
+			}
+			if werr := writeExaminerState(home, &next); werr != nil {
+				return fmt.Errorf("updating examiner.json after clearing retired reservation %s: %w", label, werr)
+			}
+			if frozenTerm && !(rerr == nil && alreadyRetired) {
+				say("retired destroyed examiner GPU (machine %s) for reservation %s", mappedID, label)
+			} else {
+				say("cleared pending examiner reservation %s (machine %s already retired in spend log)", label, mappedID)
+			}
+			if firstEndErr != nil {
+				return firstEndErr
+			}
+			return spendErr
+		}
 	}
 	if clearLabel == "" {
 		next := *st

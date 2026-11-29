@@ -90,7 +90,7 @@ func (f *fakeRunPod) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		json.NewEncoder(w).Encode(p)
 	case r.Method == "GET" && r.URL.Path == "/pods":
-		var list []Pod
+		list := []Pod{}
 		for _, p := range f.pods {
 			list = append(list, *p)
 		}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -304,8 +305,16 @@ func liumPodRental(p liumPod) Rental {
 
 // Rentals are the pods the key may see: with pod visibility "own", those it rented.
 func (m *liumMarket) Rentals(ctx context.Context) ([]Rental, error) {
+	var raw json.RawMessage
+	if _, err := m.a.do(ctx, "GET", "/pods", nil, &raw); err != nil {
+		return nil, err
+	}
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || b[0] != '[' {
+		return nil, &APIError{Market: "lium", Status: 200, Detail: "missing pods array in inventory response"}
+	}
 	var pods []liumPod
-	if _, err := m.a.do(ctx, "GET", "/pods", nil, &pods); err != nil {
+	if err := json.Unmarshal(b, &pods); err != nil {
 		return nil, err
 	}
 	out := make([]Rental, 0, len(pods))

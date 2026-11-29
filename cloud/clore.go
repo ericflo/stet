@@ -320,14 +320,24 @@ func (m *cloreMarket) Rentals(ctx context.Context) ([]Rental, error) {
 
 // orders are the account's orders, with the server each is on.
 func (m *cloreMarket) orders(ctx context.Context) ([]cloreRental, error) {
-	var out struct {
-		Orders []cloreOrder `json:"orders"`
-	}
-	if err := m.do(ctx, "GET", "/my_orders", nil, func(raw []byte) error { return json.Unmarshal(raw, &out) }); err != nil {
+	var orders []cloreOrder
+	if err := m.do(ctx, "GET", "/my_orders", nil, func(raw []byte) error {
+		var out struct {
+			Orders json.RawMessage `json:"orders"`
+		}
+		if err := json.Unmarshal(raw, &out); err != nil {
+			return err
+		}
+		ob := bytes.TrimSpace(out.Orders)
+		if len(ob) == 0 || ob[0] != '[' {
+			return &APIError{Market: "clore", Status: 200, Detail: "missing orders array in inventory response"}
+		}
+		return json.Unmarshal(ob, &orders)
+	}); err != nil {
 		return nil, err
 	}
 	var rentals []cloreRental
-	for _, o := range out.Orders {
+	for _, o := range orders {
 		card := o.Specs.GPU
 		if g := cloreGPU.FindStringSubmatch(card); g != nil {
 			card = g[2]

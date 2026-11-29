@@ -37,7 +37,8 @@ func newVast(base, key string) *vastMarket {
 	return &vastMarket{a: newAPI("vast", base, "Authorization", "Bearer "+key)}
 }
 
-func (m *vastMarket) MarkChargesSupported() { m.chargesSupported.Store(true) }
+func (m *vastMarket) MarkChargesSupported()  { m.chargesSupported.Store(true) }
+func (m *vastMarket) ChargesSupported() bool { return m.chargesSupported.Load() }
 
 func (m *vastMarket) Name() string { return "vast" }
 
@@ -184,16 +185,124 @@ func workerOfferTransferDollars(inetDownCost, downloadGB float64) float64 {
 	return 0
 }
 
-func (m *vastMarket) Offers(ctx context.Context, n Need) ([]Offer, error) {
-	var out struct {
-		Offers []vastOffer `json:"offers"`
+// validateVastEnvelope checks that an HTTP 200 Vast.ai JSON response is a non-empty JSON object
+// without an explicit error envelope (`"success": false` or a non-empty `"error"` field).
+func validateVastEnvelope(raw []byte) (map[string]json.RawMessage, error) {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 {
+		return nil, &APIError{Market: "vast", Status: 200, Detail: "empty response body"}
 	}
-	if _, err := m.a.do(ctx, "POST", "/api/v0/bundles/", vastQuery(n), &out); err != nil {
+	if b[0] != '{' {
+		return nil, &APIError{Market: "vast", Status: 200, Detail: "expected JSON object"}
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(b, &fields); err != nil {
+		return nil, err
+	}
+	var env struct {
+		Success *bool           `json:"success"`
+		Error   json.RawMessage `json:"error"`
+		Msg     string          `json:"msg"`
+		Detail  string          `json:"detail"`
+	}
+	if err := json.Unmarshal(b, &env); err != nil {
+		return nil, err
+	}
+	detail := strings.TrimSpace(env.Msg)
+	if detail == "" {
+		detail = strings.TrimSpace(env.Detail)
+	}
+	errTrim := bytes.TrimSpace(env.Error)
+	hasErrField := len(errTrim) > 0 &&
+		!bytes.Equal(errTrim, []byte("null")) &&
+		!bytes.Equal(errTrim, []byte(`""`)) &&
+		!bytes.Equal(errTrim, []byte("false")) &&
+		!bytes.Equal(errTrim, []byte("0"))
+	if env.Success != nil && !*env.Success {
+		if detail == "" && hasErrField {
+			detail = strings.Trim(string(errTrim), `"`)
+		}
+		if detail == "" {
+			detail = "Vast reported success=false"
+		}
+		return nil, &APIError{Market: "vast", Status: 200, Detail: detail}
+	}
+	if hasErrField {
+		if detail == "" {
+			detail = strings.Trim(string(errTrim), `"`)
+		}
+		return nil, &APIError{Market: "vast", Status: 200, Detail: detail}
+	}
+	return fields, nil
+}
+
+// decodeVastInstancesPage validates a Vast.ai /api/v1/instances/ response envelope and requires
+// an explicit JSON array in "instances" before accepting the page as fresh inventory.
+func decodeVastInstancesPage(raw []byte) ([]vastInstance, *string, error) {
+	fields, err := validateVastEnvelope(raw)
+	if err != nil {
+		return nil, nil, err
+	}
+	instRaw, ok := fields["instances"]
+	if !ok {
+		return nil, nil, &APIError{Market: "vast", Status: 200, Detail: "missing instances array in inventory response"}
+	}
+	instTrim := bytes.TrimSpace(instRaw)
+	if len(instTrim) == 0 || instTrim[0] != '[' {
+		return nil, nil, &APIError{Market: "vast", Status: 200, Detail: "instances field is not a JSON array"}
+	}
+	var instances []vastInstance
+	if err := json.Unmarshal(instTrim, &instances); err != nil {
+		return nil, nil, err
+	}
+	var nextToken *string
+	if ntRaw, hasNT := fields["next_token"]; hasNT {
+		ntTrim := bytes.TrimSpace(ntRaw)
+		if len(ntTrim) > 0 && !bytes.Equal(ntTrim, []byte("null")) {
+			var tok string
+			if err := json.Unmarshal(ntTrim, &tok); err != nil {
+				return nil, nil, err
+			}
+			nextToken = &tok
+		}
+	}
+	return instances, nextToken, nil
+}
+
+// decodeVastOffersPage validates a Vast.ai /api/v0/bundles/ response envelope and requires an
+// explicit JSON array in "offers".
+func decodeVastOffersPage(raw []byte) ([]vastOffer, error) {
+	fields, err := validateVastEnvelope(raw)
+	if err != nil {
+		return nil, err
+	}
+	offRaw, ok := fields["offers"]
+	if !ok {
+		return nil, &APIError{Market: "vast", Status: 200, Detail: "missing offers array in bundle response"}
+	}
+	offTrim := bytes.TrimSpace(offRaw)
+	if len(offTrim) == 0 || offTrim[0] != '[' {
+		return nil, &APIError{Market: "vast", Status: 200, Detail: "offers field is not a JSON array"}
+	}
+	var offers []vastOffer
+	if err := json.Unmarshal(offTrim, &offers); err != nil {
+		return nil, err
+	}
+	return offers, nil
+}
+
+func (m *vastMarket) Offers(ctx context.Context, n Need) ([]Offer, error) {
+	var raw json.RawMessage
+	if _, err := m.a.do(ctx, "POST", "/api/v0/bundles/", vastQuery(n), &raw); err != nil {
+		return nil, err
+	}
+	rawOffers, err := decodeVastOffersPage(raw)
+	if err != nil {
 		return nil, err
 	}
 	dlGB := workerDownloadGBFor(n.Curators)
 	var offers []Offer
-	for _, o := range out.Offers {
+	for _, o := range rawOffers {
 		if o.NumGPUs != 1 {
 			continue
 		}
@@ -597,26 +706,32 @@ func vastInstanceRental(i vastInstance) Rental {
 func (m *vastMarket) Rentals(ctx context.Context) ([]Rental, error) {
 	var all []Rental
 	after := ""
+	seenTokens := map[string]bool{}
 	for page := 0; page < 100; page++ {
 		q := url.Values{"limit": {"25"}}
 		if after != "" {
 			q.Set("after_token", after)
 		}
-		var out struct {
-			Instances []vastInstance `json:"instances"`
-			NextToken *string        `json:"next_token"`
-		}
+		var raw json.RawMessage
 		// The path ends in a slash: without it Vast answers 301.
-		if _, err := m.a.do(ctx, "GET", "/api/v1/instances/?"+q.Encode(), nil, &out); err != nil {
+		if _, err := m.a.do(ctx, "GET", "/api/v1/instances/?"+q.Encode(), nil, &raw); err != nil {
 			return nil, err
 		}
-		for _, i := range out.Instances {
+		instances, nextToken, err := decodeVastInstancesPage(raw)
+		if err != nil {
+			return nil, err
+		}
+		for _, i := range instances {
 			all = append(all, vastInstanceRental(i))
 		}
-		if out.NextToken == nil || *out.NextToken == "" {
+		if nextToken == nil || *nextToken == "" {
 			return all, nil
 		}
-		after = *out.NextToken
+		if seenTokens[*nextToken] || *nextToken == after {
+			return nil, fmt.Errorf("Vast inventory pagination repeated next_token %q", *nextToken)
+		}
+		seenTokens[*nextToken] = true
+		after = *nextToken
 	}
 	return all, fmt.Errorf("Vast listed more than 2,500 instances")
 }
@@ -633,15 +748,13 @@ func (m *vastMarket) LookupOnce(ctx context.Context, id string) (*Rental, bool, 
 }
 
 func (m *vastMarket) lookupWith(ctx context.Context, id string, retry bool) (*Rental, bool, error) {
-	var raw struct {
-		Instances json.RawMessage `json:"instances"`
-	}
+	var body json.RawMessage
 	var status int
 	var err error
 	if retry {
-		status, err = m.a.do(ctx, "GET", "/api/v0/instances/"+url.PathEscape(id)+"/", nil, &raw)
+		status, err = m.a.do(ctx, "GET", "/api/v0/instances/"+url.PathEscape(id)+"/", nil, &body)
 	} else {
-		status, err = m.a.doOnce(ctx, "GET", "/api/v0/instances/"+url.PathEscape(id)+"/", nil, &raw)
+		status, err = m.a.doOnce(ctx, "GET", "/api/v0/instances/"+url.PathEscape(id)+"/", nil, &body)
 	}
 	if status == 404 {
 		return nil, false, nil
@@ -649,7 +762,11 @@ func (m *vastMarket) lookupWith(ctx context.Context, id string, retry bool) (*Re
 	if err != nil {
 		return nil, false, err
 	}
-	b := bytes.TrimSpace(raw.Instances)
+	fields, err := validateVastEnvelope(body)
+	if err != nil {
+		return nil, false, err
+	}
+	b := bytes.TrimSpace(fields["instances"])
 	if len(b) == 0 {
 		return nil, false, fmt.Errorf("Vast.ai lookup for %q returned empty response without instances field", id)
 	}
@@ -724,11 +841,20 @@ func (m *vastMarket) Logs(ctx context.Context, id string, n int) ([]string, erro
 // End destroys an instance: stopped, its disk would still be billed. One already gone is not
 // an error.
 func (m *vastMarket) End(ctx context.Context, id string) error {
-	status, err := m.a.do(ctx, "DELETE", "/api/v0/instances/"+url.PathEscape(id)+"/", nil, nil)
+	var raw json.RawMessage
+	status, err := m.a.do(ctx, "DELETE", "/api/v0/instances/"+url.PathEscape(id)+"/", nil, &raw)
 	if status == 404 {
 		return nil
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if _, err := validateVastEnvelope(raw); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Check asks who the key belongs to, and the credit left.
@@ -740,7 +866,11 @@ func (m *vastMarket) Check(ctx context.Context) (Account, error) {
 	if _, err := m.a.do(ctx, "GET", "/api/v0/users/current/", nil, &u); err != nil {
 		return Account{}, err
 	}
-	if _, err := m.a.do(ctx, "GET", "/api/v1/instances/?limit=1", nil, nil); err != nil {
+	var instRaw json.RawMessage
+	if _, err := m.a.do(ctx, "GET", "/api/v1/instances/?limit=1", nil, &instRaw); err != nil {
+		return Account{}, err
+	}
+	if _, _, err := decodeVastInstancesPage(instRaw); err != nil {
 		return Account{}, err
 	}
 	a := Account{Balance: u.Credit, Known: true}
@@ -795,14 +925,16 @@ func (m *vastMarket) ExaminerOffersByTier(ctx context.Context, maxPrice, maxTran
 		if maxPrice > 0 {
 			q["dph_total"] = map[string]any{"lte": maxPrice}
 		}
-		var out struct {
-			Offers []vastOffer `json:"offers"`
+		var raw json.RawMessage
+		if _, err := m.a.do(ctx, "POST", "/api/v0/bundles/", q, &raw); err != nil {
+			return nil, tier, err
 		}
-		if _, err := m.a.do(ctx, "POST", "/api/v0/bundles/", q, &out); err != nil {
+		rawOffers, err := decodeVastOffersPage(raw)
+		if err != nil {
 			return nil, tier, err
 		}
 		var offers []ExaminerOffer
-		for _, o := range out.Offers {
+		for _, o := range rawOffers {
 			if o.NumGPUs != 1 {
 				continue
 			}
@@ -1102,19 +1234,21 @@ func (m *vastMarket) RentExaminer(ctx context.Context, offerID string, l Examine
 func (m *vastMarket) ListExaminers(ctx context.Context) ([]ExaminerInstance, error) {
 	var all []ExaminerInstance
 	after := ""
+	seenTokens := map[string]bool{}
 	for page := 0; page < 100; page++ {
 		q := url.Values{"limit": {"25"}}
 		if after != "" {
 			q.Set("after_token", after)
 		}
-		var out struct {
-			Instances []vastInstance `json:"instances"`
-			NextToken *string        `json:"next_token"`
-		}
-		if _, err := m.a.do(ctx, "GET", "/api/v1/instances/?"+q.Encode(), nil, &out); err != nil {
+		var raw json.RawMessage
+		if _, err := m.a.do(ctx, "GET", "/api/v1/instances/?"+q.Encode(), nil, &raw); err != nil {
 			return nil, err
 		}
-		for _, i := range out.Instances {
+		instances, nextToken, err := decodeVastInstancesPage(raw)
+		if err != nil {
+			return nil, err
+		}
+		for _, i := range instances {
 			label := ""
 			if i.Label != nil {
 				label = *i.Label
@@ -1152,10 +1286,14 @@ func (m *vastMarket) ListExaminers(ctx context.Context) ([]ExaminerInstance, err
 				PartialRate: partial, Created: created,
 			})
 		}
-		if out.NextToken == nil || *out.NextToken == "" {
+		if nextToken == nil || *nextToken == "" {
 			return all, nil
 		}
-		after = *out.NextToken
+		if seenTokens[*nextToken] || *nextToken == after {
+			return nil, fmt.Errorf("Vast examiner inventory pagination repeated next_token %q", *nextToken)
+		}
+		seenTokens[*nextToken] = true
+		after = *nextToken
 	}
 	return all, fmt.Errorf("Vast listed more than 2,500 instances")
 }
@@ -1337,18 +1475,10 @@ func (m *vastMarket) TransferChargesDetailed(ctx context.Context, from, to time.
 				NextToken *string          `json:"next_token"`
 			}
 			if pageErr == nil {
-				if uerr := json.Unmarshal(raw, &resp); uerr != nil {
+				if _, verr := validateVastEnvelope(raw); verr != nil {
+					pageErr = fmt.Errorf("Vast.ai charges for %s: %w", dayKey, verr)
+				} else if uerr := json.Unmarshal(raw, &resp); uerr != nil {
 					pageErr = fmt.Errorf("Vast.ai charges for %s returned invalid JSON: %w", dayKey, uerr)
-				} else if resp.Success != nil && !*resp.Success {
-					detail := strings.TrimSpace(resp.Msg)
-					if detail == "" {
-						detail = strings.TrimSpace(resp.Error)
-					}
-					if detail != "" {
-						pageErr = fmt.Errorf("Vast.ai charges for %s returned success=false: %s", dayKey, detail)
-					} else {
-						pageErr = fmt.Errorf("Vast.ai charges for %s returned success=false", dayKey)
-					}
 				} else if resp.Results == nil && resp.Charges == nil {
 					pageErr = fmt.Errorf("Vast.ai charges for %s omitted results/charges array", dayKey)
 				} else {

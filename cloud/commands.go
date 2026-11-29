@@ -272,14 +272,25 @@ func cmdStatus(ctx context.Context, f *Fleet) error {
 	if rented == 0 {
 		fmt.Fprintf(f.out, "Nothing rented (%d keys in the pool).\n", len(v.Workers))
 	}
-	if ex := readExaminerState(f.o.Home); ex != nil && ex.InstanceID != "" {
-		fmt.Fprintf(f.out, "Examiner GPU: machine %s for %s ($%.2f/h, up %s)\n", ex.InstanceID, ex.RoundID, ex.Price, now.Sub(ex.Created).Round(time.Minute))
-	} else if ex != nil && ex.PendingRent {
-		fmt.Fprintf(f.out, "Examiner GPU: rental reservation %s pending for %s ($%.2f/h; run `stet-cloud examiner resolve` after verifying on Vast.ai)\n", ex.ReservedLabel, ex.RoundID, ex.Price)
-	} else if ex != nil && len(ex.Unresolved) > 0 {
-		fmt.Fprintf(f.out, "Examiner GPU: %d unresolved instance(s) awaiting teardown\n", len(ex.Unresolved))
-	} else if ex != nil && len(ex.PendingSpends) > 0 {
-		fmt.Fprintf(f.out, "Examiner GPU: idle (%d pending spend record(s) awaiting spent.jsonl flush)\n", len(ex.PendingSpends))
+	if ex := readExaminerState(f.o.Home); ex != nil {
+		activeUnresolved := 0
+		for _, u := range ex.Unresolved {
+			if u.ID != "" && !spentHasExaminer(f.o.Home, u.ID) {
+				activeUnresolved++
+			}
+		}
+		pendingRetired := ex.PendingRent && ex.InstanceID == "" && ex.ReservedLabel != "" &&
+			spentHasExaminer(f.o.Home, f.resolveExaminerLabelFor(v.Ledger, ex.ReservedLabel))
+		switch {
+		case ex.InstanceID != "" && !spentHasExaminer(f.o.Home, ex.InstanceID):
+			fmt.Fprintf(f.out, "Examiner GPU: machine %s for %s ($%.2f/h, up %s)\n", ex.InstanceID, ex.RoundID, ex.Price, now.Sub(ex.Created).Round(time.Minute))
+		case ex.PendingRent && !pendingRetired:
+			fmt.Fprintf(f.out, "Examiner GPU: rental reservation %s pending for %s ($%.2f/h; run `stet-cloud examiner resolve` after verifying on Vast.ai)\n", ex.ReservedLabel, ex.RoundID, ex.Price)
+		case activeUnresolved > 0:
+			fmt.Fprintf(f.out, "Examiner GPU: %d unresolved instance(s) awaiting teardown\n", activeUnresolved)
+		case len(ex.PendingSpends) > 0:
+			fmt.Fprintf(f.out, "Examiner GPU: idle (%d pending spend record(s) awaiting spent.jsonl flush)\n", len(ex.PendingSpends))
+		}
 	}
 	if v.hourlyUnknown() {
 		fmt.Fprintf(f.out, "\n$%.2f an hour now (incomplete: rate unknown on %s) · about $%.2f today (UTC)\n", v.Hourly, v.unknownRateSummary(), v.Today)
@@ -513,6 +524,7 @@ func tick(ctx context.Context, f *Fleet) (err error) {
 		}
 		return dec, nonDisp, disp
 	}
+	var hardBillingErr error
 	syncTickBilling := func() error {
 		bNow := f.now()
 		berr := f.refreshStaleDatedCharges(ctx, v.Ledger, v.AnsweredMarkets, bNow)
@@ -527,6 +539,14 @@ func tick(ctx context.Context, f *Fleet) (err error) {
 			reserved = v.ExaminerLive
 			if reserved == 0 && needExaminer && f.examiner == nil && f.o.Examiner.Addr != "" {
 				reserved = 1
+			}
+		} else if berr == nil {
+			berr = aerr
+		}
+		if berr != nil {
+			var bcErr *billingCoverageError
+			if !errors.As(berr, &bcErr) && hardBillingErr == nil {
+				hardBillingErr = berr
 			}
 		}
 		return berr
@@ -621,8 +641,12 @@ func tick(ctx context.Context, f *Fleet) (err error) {
 				admitOK = false
 				admissionBlocked = true
 				var bcErr *billingCoverageError
-				if errors.As(serr, &bcErr) && !bcErr.Inventory {
-					dailyBlocked = true
+				if errors.As(serr, &bcErr) {
+					if !bcErr.Inventory {
+						dailyBlocked = true
+					}
+				} else if hardBillingErr == nil {
+					hardBillingErr = serr
 				}
 			} else if f.o.DailyBudget > 0 && todayNow >= f.o.DailyBudget {
 				offers = nil
@@ -883,12 +907,15 @@ func tick(ctx context.Context, f *Fleet) (err error) {
 	}
 	postLive := v.liveWorkerCount()
 	launchN := min(d.Launch, max(0, (f.o.MaxWorkers-launchReserved)-postLive))
-	if exErr != nil || snapErr != nil {
+	if exErr != nil || snapErr != nil || hardBillingErr != nil {
 		launchN = 0
 	}
 	rec.Rented, err = f.launchExcluding(ctx, v, launchN, d.LaunchLong, d.LaunchEarly, d.LaunchRuns, d.ExamDue, evicted)
 	if !billingSynced {
 		_ = syncTickBilling()
+	}
+	if err == nil && hardBillingErr != nil {
+		return hardBillingErr
 	}
 	return err
 }
@@ -1810,10 +1837,10 @@ func cmdWorkersResolve(ctx context.Context, f *Fleet, end bool, clearIDs ...stri
 		if start.IsZero() || start.After(now) {
 			start = now
 		}
-		if p.State == "gone" {
+		if p.State == "gone" || p.State == "ended" {
 			statusWord := strings.ToLower(p.Status)
 			if statusWord == "" {
-				statusWord = "gone"
+				statusWord = p.State
 			}
 			if f.o.DryRun {
 				f.say("would retire already-%s matching contract %s for pending worker %s on %s", statusWord, p.ID, pr.Handle, marketTitle(pr.Market))
