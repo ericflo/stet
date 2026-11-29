@@ -98,11 +98,27 @@ fi
 if { [ "${STET_WORKER_SANDBOX:-container}" = bwrap ] || [ "$is_probe" = "1" ]; } && ! command -v bwrap >/dev/null 2>&1; then
   pkgs="$pkgs bubblewrap"
 fi
+pkgs=${pkgs# }
 if [ -n "$pkgs" ]; then
-  for i in 1 2 3; do
-    apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq --no-install-recommends $pkgs >/dev/null 2>&1 && break
-    say "could not install$pkgs; trying again"
-    sleep 20
+  # apt drops to _apt and cannot write inside our 0700 $TMPDIR under $home.
+  # Try the image's default sources first, then fall back to Ubuntu mirrors if
+  # archive.ubuntu.com or security.ubuntu.com is unreachable or timing out.
+  for mirror in "" "http://azure.archive.ubuntu.com/ubuntu/" "http://mirrors.ocf.berkeley.edu/ubuntu/" "http://mirrors.mit.edu/ubuntu/"; do
+    if [ -n "$mirror" ]; then
+      switched=0
+      for f in ${STET_APT_SOURCES:-/etc/apt/sources.list /etc/apt/sources.list.d/ubuntu.sources}; do
+        if [ -w "$f" ] && grep -qsE 'https?://[^[:space:]]+/ubuntu' "$f" 2>/dev/null; then
+          sed -i -E "s|https?://[^[:space:]]+/ubuntu/?|$mirror|g" "$f" 2>/dev/null && switched=1 || true
+        fi
+      done
+      [ "$switched" = "1" ] && say "switched Ubuntu apt mirror to $mirror"
+    fi
+    if TMPDIR=/tmp apt-get update -qq -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 -o Acquire::Retries=1 >/dev/null 2>&1 \
+      && TMPDIR=/tmp apt-get install -y -qq --no-install-recommends -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=2 $pkgs >/dev/null 2>&1; then
+      break
+    fi
+    say "could not install $pkgs; trying again"
+    sleep 10
   done
 fi
 command -v curl >/dev/null 2>&1 || end_pod "curl could not be installed"

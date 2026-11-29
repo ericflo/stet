@@ -374,3 +374,71 @@ exit 0`, "1", map[string]string{"gcc": ccProbe})
 		t.Fatalf("grade-only worker should skip compiler toolchain and run verify; apt=%q stet=%q\nout=%s", aptGrade, stetGrade, outGrade)
 	}
 }
+
+// When archive.ubuntu.com / security.ubuntu.com is unreachable, worker.sh runs apt-get with
+// TMPDIR=/tmp (readable by _apt) and rewrites Ubuntu apt sources across fallback mirrors until
+// update + install succeed.
+func TestWorkerAptUsesPublicTmpdirAndFallsBackAcrossUbuntuMirrors(t *testing.T) {
+	w := newWorkerRun(t, `case "$1" in --version) echo "stet 0.0.0" ;; verify) echo "$*" >> "$LOG/stet" ;; esac`)
+	sources := filepath.Join(w.dir, "ubuntu.sources")
+	initial := "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu/\nSuites: noble\n\nTypes: deb\nURIs: http://security.ubuntu.com/ubuntu/\nSuites: noble-security\n"
+	if err := os.WriteFile(sources, []byte(initial), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w.env = append(w.env, "STET_WORKER_EDITS=1", "STET_APT_SOURCES="+sources)
+
+	shim := filepath.Join(w.dir, "shim")
+	os.MkdirAll(shim, 0o755)
+	for _, tool := range []string{"bash", "sh", "mkdir", "chmod", "touch", "rm", "date", "printf", "grep", "cat", "cp", "base64", "stat", "sed", "head", "awk", "df", "free", "nproc", "uname"} {
+		if p, err := exec.LookPath(tool); err == nil {
+			os.Symlink(p, filepath.Join(shim, tool))
+		}
+	}
+	writeShim := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(w.bin, name), []byte("#!/bin/bash\n"+body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeShim("id", `echo 0`)
+	// Fail default archive.ubuntu.com AND the first fallback mirror (azure), then succeed on
+	// the second fallback mirror (mirrors.ocf.berkeley.edu) while checking TMPDIR=/tmp.
+	writeShim("apt-get", `echo "TMPDIR=$TMPDIR $*" >> "$LOG/apt"
+if [ "$TMPDIR" != "/tmp" ]; then
+  echo "unexpected TMPDIR=$TMPDIR" >&2
+  exit 1
+fi
+if ! grep -q "http://mirrors.ocf.berkeley.edu/ubuntu/" "$STET_APT_SOURCES"; then
+  exit 1
+fi
+if [ "$1" = "install" ]; then
+  printf '#!/bin/sh\ncase "$*" in *-shared*-fPIC*|*-fPIC*-shared*) exit 0 ;; *) exit 1 ;; esac\n' > "$LOG/bin/gcc" && chmod +x "$LOG/bin/gcc"
+  printf '#!/bin/sh\ncase "$*" in *-shared*-fPIC*|*-fPIC*-shared*) exit 0 ;; *) exit 1 ;; esac\n' > "$LOG/bin/g++" && chmod +x "$LOG/bin/g++"
+fi
+exit 0`)
+	for i, e := range w.env {
+		if strings.HasPrefix(e, "PATH=") {
+			w.env[i] = "PATH=" + w.bin + ":" + shim
+		}
+	}
+
+	out, err := w.cmd().CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	rewritten, err := os.ReadFile(sources)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rewritten), "archive.ubuntu.com") || strings.Contains(string(rewritten), "security.ubuntu.com") {
+		t.Fatalf("expected both archive and security URIs to be rewritten:\n%s", rewritten)
+	}
+	if strings.Count(string(rewritten), "http://mirrors.ocf.berkeley.edu/ubuntu/") != 2 {
+		t.Fatalf("expected both stanzas rewritten to second fallback mirror:\n%s", rewritten)
+	}
+	if !strings.Contains(w.log("apt"), "TMPDIR=/tmp install") {
+		t.Fatalf("expected apt-get install to receive TMPDIR=/tmp:\n%s", w.log("apt"))
+	}
+	if !strings.Contains(w.log("stet"), "verify --edits") {
+		t.Fatalf("expected stet verify --edits after mirror fallback:\n%s", out)
+	}
+}
