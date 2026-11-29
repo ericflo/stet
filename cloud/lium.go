@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -39,7 +41,7 @@ const liumImage, liumImageTag = "daturaai/pytorch", "2.12.0-py3.12-cuda13.0.2-de
 const liumCommand = `bash -c '` + workerInner + `'`
 
 // liumHours is how long Lium lets a pod live, whatever becomes of the fleet: its own backstop.
-const liumHours = 3
+const liumHours = 6
 
 // liumExecutor is one node, of the fields read here. Memory and disk are in kB.
 type liumExecutor struct {
@@ -80,7 +82,7 @@ type liumExecutor struct {
 // memory and disk shared out among its GPUs enough for one.
 func liumOffer(e liumExecutor, n Need) (Offer, bool) {
 	gpus := max(e.GPUCount, 1)
-	if e.Tier != "secure" || e.AvailableGPUCount < 1 || e.FrequentRentFailures || e.PricePerGPU <= 0 {
+	if e.Tier != "secure" || e.AvailableGPUCount < 1 || e.FrequentRentFailures || !validRate(e.PricePerGPU) {
 		return Offer{}, false
 	}
 	if e.MinGPUCountForRental != nil && *e.MinGPUCountForRental > 1 {
@@ -127,15 +129,15 @@ func (m *liumMarket) Offers(ctx context.Context, n Need) ([]Offer, error) {
 	return out, nil
 }
 
-// Rent rents one GPU on a node. Lium takes a container's settings only from a template, so each
-// machine has a template of its own, used once: its environment, the worker script among it,
-// and the worker as the container's command. The rent pays no more than the price offered
-// (409 when it rose: the next offer may do), ends the pod by itself after liumHours, and is
-// asked again, with the same idempotency key, when its answer is lost.
-func (m *liumMarket) Rent(ctx context.Context, o Offer, l Launch) (*Rental, error) {
-	key := sshKey(l)
-	if key == "" {
-		return nil, errors.New("Lium rents only with an SSH public key: there is none in ~/.ssh")
+// PrepareRent creates Lium's one-time container template before Fleet performs its final
+// admission refresh and writes the pending reservation, so a slow POST /templates call never
+// ages an approved admission snapshot before POST /executors/{id}/rent.
+func (m *liumMarket) PrepareRent(ctx context.Context, _ Offer, l Launch) (Launch, error) {
+	if sshKey(l) == "" {
+		return l, fmt.Errorf("%w: Lium rents only with an SSH public key: there is none in ~/.ssh", errRentRejected)
+	}
+	if l.TemplateID != "" {
+		return l, nil
 	}
 	// A Lium container's own disk is a few GB, most of it the image's: stet, its libraries
 	// and what it fetches go on the pod's volume, /workspace.
@@ -150,40 +152,104 @@ func (m *liumMarket) Rent(ctx context.Context, o Offer, l Launch) (*Rental, erro
 	var tpl struct {
 		ID string `json:"id"`
 	}
-	if _, err := m.a.do(ctx, "POST", "/templates", map[string]any{
+	if _, err := m.a.doOnce(ctx, "POST", "/templates", map[string]any{
 		"name": "stet-" + l.Name + "-" + newID()[:8], "docker_image": liumImage, "docker_image_tag": liumImageTag,
 		"category": "PYTORCH", "volumes": []string{"/workspace"}, "environment": env, "startup_commands": liumCommand,
 		"is_private": true, "one_time_template": true,
 	}, &tpl); err != nil {
-		return nil, fmt.Errorf("Lium's template for %s: %w", l.Name, err)
+		if errors.Is(err, errRequestNotSent) {
+			return l, fmt.Errorf("%w: Lium's template for %s: %w", errRentNotSent, l.Name, err)
+		}
+		// Template creation alone never rents a GPU instance.
+		return l, fmt.Errorf("%w: Lium's template for %s: %w", errRentRejected, l.Name, err)
 	}
 	if tpl.ID == "" {
-		return nil, errors.New("Lium made a template, and gave no ID for it")
+		return l, fmt.Errorf("%w: Lium made a template, and gave no ID for it", errRentRejected)
+	}
+	l.TemplateID = tpl.ID
+	return l, nil
+}
+
+// CleanupPreparedRent deletes a prepared one-time Lium template when the fleet abandons the
+// purchase attempt before sending POST /executors/{id}/rent (or after a confirmed rejection that
+// never created a pod), avoiding leaked orphan templates while preserving templates for uncertain
+// sent rent outcomes.
+func (m *liumMarket) CleanupPreparedRent(ctx context.Context, l Launch) error {
+	if strings.TrimSpace(l.TemplateID) == "" {
+		return nil
+	}
+	status, err := m.a.doOnce(ctx, "DELETE", "/templates/"+url.PathEscape(l.TemplateID), nil, nil)
+	if err != nil && status != 404 {
+		return err
+	}
+	return nil
+}
+
+// Rent rents one GPU on a node. Lium takes a container's settings only from a template, so each
+// machine has a template of its own, used once: its environment, the worker script among it,
+// and the worker as the container's command. The rent pays no more than the price offered
+// (409 when it rose: the next offer may do) and ends the pod by itself after liumHours.
+func (m *liumMarket) Rent(ctx context.Context, o Offer, l Launch) (*Rental, error) {
+	key := sshKey(l)
+	if key == "" {
+		return nil, fmt.Errorf("%w: Lium rents only with an SSH public key: there is none in ~/.ssh", errRentRejected)
+	}
+	if l.TemplateID == "" {
+		var err error
+		l, err = m.PrepareRent(ctx, o, l)
+		if err != nil {
+			return nil, err
+		}
 	}
 	body := map[string]any{
-		"pod_name": l.Name, "user_public_key": key, "template_id": tpl.ID, "gpu_count": 1, "termination_hours": liumHours,
+		"pod_name": l.Name, "user_public_key": key, "template_id": l.TemplateID, "gpu_count": 1, "termination_hours": liumHours,
 		"expected_price_per_gpu_hour": o.Price, "enable_backups": false, "enable_jupyter": false, "enable_volume_encryption": false,
 	}
 	idem := map[string]string{"Idempotency-Key": newID()}
 	var out struct {
-		Success bool   `json:"success"`
+		Success *bool  `json:"success"`
 		PodID   string `json:"pod_id"`
 	}
-	var status int
-	var err error
-	for try := 0; try < 2; try++ {
-		status, err = m.a.doWith(ctx, "POST", "/executors/"+url.PathEscape(o.ID)+"/rent", idem, body, &out)
-		if !(status == 0 || status >= 500) || ctx.Err() != nil {
-			break
+	status, err := m.a.doWithOnce(ctx, "POST", "/executors/"+url.PathEscape(o.ID)+"/rent", idem, body, &out)
+	findCreated := func() *Rental {
+		rs, lerr := m.Rentals(ctx)
+		if lerr != nil {
+			return nil
 		}
+		var matched []*Rental
+		for i := range rs {
+			if rs[i].Name == l.Name && rs[i].live() && !l.KnownIDs[rs[i].ID] {
+				if !validRate(rs[i].Price) && validRate(o.Price) {
+					rs[i].Price = o.Price
+				}
+				matched = append(matched, &rs[i])
+			}
+		}
+		if len(matched) == 1 {
+			return matched[0]
+		}
+		return nil
 	}
 	switch {
-	case err == nil && out.PodID != "":
+	case err == nil && out.PodID != "" && (out.Success == nil || *out.Success):
 		return &Rental{Market: "lium", ID: out.PodID, Name: l.Name, Card: o.Card, Price: o.Price, State: "starting", Status: "PENDING", Created: time.Now()}, nil
+	case err == nil && out.Success != nil && !*out.Success:
+		return nil, fmt.Errorf("%w: Lium refused rent (%d)", errRentRejected, status)
 	case err == nil:
+		if found := findCreated(); found != nil {
+			return found, nil
+		}
 		return nil, fmt.Errorf("Lium answered %d to a rent, without a pod", status)
+	case errors.Is(err, errRequestNotSent):
+		return nil, fmt.Errorf("%w: %w", errRentNotSent, err)
 	case status == 400 || status == 404 || status == 409 || status == 410:
 		return nil, fmt.Errorf("%w (%v)", errNoRoom, err)
+	case status >= 400 && status < 500 && status != http.StatusRequestTimeout:
+		return nil, fmt.Errorf("%w (%v)", errRentRejected, err)
+	case status == 0 || status == http.StatusRequestTimeout || status >= 500:
+		if found := findCreated(); found != nil {
+			return found, nil
+		}
 	}
 	return nil, err
 }
@@ -226,33 +292,90 @@ func liumState(status string) string {
 	return strings.ToLower(status)
 }
 
+func liumPodRental(p liumPod) Rental {
+	price := 0.0
+	if p.Price != nil {
+		price = *p.Price
+	}
+	r := Rental{Market: "lium", ID: p.ID, Name: p.PodName, Card: shortGPU(p.GPUName), Price: price,
+		State: liumState(p.Status), Status: p.Status, Created: liumTime(p.CreatedAt)}
+	r.Phase = strings.ToLower(p.Status)
+	if p.Phase != nil && *p.Phase != "" {
+		r.Phase += ": " + *p.Phase
+	}
+	r.Up = map[bool]string{true: "yes", false: "no"}[p.Status == "RUNNING"]
+	r.Detail = r.Phase
+	if p.NodeOffline {
+		r.Phase += " (node offline)"
+		r.Detail = r.Phase
+	}
+	return r
+}
+
 // Rentals are the pods the key may see: with pod visibility "own", those it rented.
 func (m *liumMarket) Rentals(ctx context.Context) ([]Rental, error) {
+	return m.rentalsWith(ctx, true)
+}
+
+func (m *liumMarket) RentalsOnce(ctx context.Context) ([]Rental, error) {
+	return m.rentalsWith(ctx, false)
+}
+
+func (m *liumMarket) rentalsWith(ctx context.Context, retry bool) ([]Rental, error) {
+	var raw json.RawMessage
+	var err error
+	if retry {
+		_, err = m.a.do(ctx, "GET", "/pods", nil, &raw)
+	} else {
+		_, err = m.a.doOnce(ctx, "GET", "/pods", nil, &raw)
+	}
+	if err != nil {
+		return nil, err
+	}
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || b[0] != '[' {
+		return nil, &APIError{Market: "lium", Status: 200, Detail: "missing pods array in inventory response"}
+	}
 	var pods []liumPod
-	if _, err := m.a.do(ctx, "GET", "/pods", nil, &pods); err != nil {
+	if err := json.Unmarshal(b, &pods); err != nil {
 		return nil, err
 	}
 	out := make([]Rental, 0, len(pods))
 	for _, p := range pods {
-		price := 0.0
-		if p.Price != nil {
-			price = *p.Price
-		}
-		r := Rental{Market: "lium", ID: p.ID, Name: p.PodName, Card: shortGPU(p.GPUName), Price: price,
-			State: liumState(p.Status), Status: p.Status, Created: liumTime(p.CreatedAt)}
-		r.Phase = strings.ToLower(p.Status)
-		if p.Phase != nil && *p.Phase != "" {
-			r.Phase += ": " + *p.Phase
-		}
-		r.Up = map[bool]string{true: "yes", false: "no"}[p.Status == "RUNNING"]
-		r.Detail = r.Phase
-		if p.NodeOffline {
-			r.Phase += " (node offline)"
-			r.Detail = r.Phase
-		}
-		out = append(out, r)
+		out = append(out, liumPodRental(p))
 	}
 	return out, nil
+}
+
+// Lookup verifies one Lium pod directly by ID when a listing omits it.
+func (m *liumMarket) Lookup(ctx context.Context, id string) (*Rental, bool, error) {
+	return m.lookupWith(ctx, id, true)
+}
+
+func (m *liumMarket) LookupOnce(ctx context.Context, id string) (*Rental, bool, error) {
+	return m.lookupWith(ctx, id, false)
+}
+
+func (m *liumMarket) lookupWith(ctx context.Context, id string, retry bool) (*Rental, bool, error) {
+	var p liumPod
+	var status int
+	var err error
+	if retry {
+		status, err = m.a.do(ctx, "GET", "/pods/"+url.PathEscape(id), nil, &p)
+	} else {
+		status, err = m.a.doOnce(ctx, "GET", "/pods/"+url.PathEscape(id), nil, &p)
+	}
+	if status == 404 {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if p.ID == "" || p.ID != id {
+		return nil, false, fmt.Errorf("Lium lookup for %q returned unexpected pod id %q", id, p.ID)
+	}
+	r := liumPodRental(p)
+	return &r, true, nil
 }
 
 // sshTo is where to log in to a pod: "root@host", and the port.

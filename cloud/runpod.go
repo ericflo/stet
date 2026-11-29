@@ -4,14 +4,17 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -135,8 +138,18 @@ func (g *GPUType) price(cloud string) float64 {
 }
 
 // do makes one call. A 429 is waited out as RunPod asks; a read that fails on the way is
-// asked again. A create is not, here: see create.
+// asked again. A create is not, here: see create (which uses doOnce).
 func (r *RunPod) do(ctx context.Context, method, path string, body any, into any) (int, error) {
+	return r.doWithOpts(ctx, method, path, body, into, true)
+}
+
+// doOnce sends a single HTTP request without 429 Retry-After backoff or retry loops (used for
+// paid creates so a rate-limited create never sleeps and retries against stale admission state).
+func (r *RunPod) doOnce(ctx context.Context, method, path string, body any, into any) (int, error) {
+	return r.doWithOpts(ctx, method, path, body, into, false)
+}
+
+func (r *RunPod) doWithOpts(ctx context.Context, method, path string, body any, into any, retry bool) (int, error) {
 	var raw []byte
 	if body != nil {
 		var err error
@@ -145,7 +158,20 @@ func (r *RunPod) do(ctx context.Context, method, path string, body any, into any
 		}
 	}
 	for attempt := 0; ; attempt++ {
-		req, err := http.NewRequestWithContext(ctx, method, r.base+path, bytes.NewReader(raw))
+		var gotConn, wroteAny, tlsStarted, tlsDone atomic.Bool
+		trace := &httptrace.ClientTrace{
+			GotConn:           func(httptrace.GotConnInfo) { gotConn.Store(true) },
+			WroteHeaderField:  func(string, []string) { wroteAny.Store(true) },
+			WroteHeaders:      func() { wroteAny.Store(true) },
+			WroteRequest:      func(httptrace.WroteRequestInfo) { wroteAny.Store(true) },
+			TLSHandshakeStart: func() { tlsStarted.Store(true) },
+			TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
+				if err == nil {
+					tlsDone.Store(true)
+				}
+			},
+		}
+		req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), method, r.base+path, bytes.NewReader(raw))
 		if err != nil {
 			return 0, err
 		}
@@ -156,11 +182,14 @@ func (r *RunPod) do(ctx context.Context, method, path string, body any, into any
 		}
 		resp, err := r.http.Do(req)
 		if err != nil {
-			if method == "GET" && attempt < 3 && ctx.Err() == nil {
+			if retry && method == "GET" && attempt < 3 && ctx.Err() == nil {
 				if err := r.sleep(ctx, time.Duration(attempt+1)*2*time.Second); err != nil {
 					return 0, err
 				}
 				continue
+			}
+			if isProvenPreSendError(err, gotConn.Load(), wroteAny.Load(), tlsStarted.Load(), tlsDone.Load()) {
+				return 0, fmt.Errorf("%w: RunPod could not be reached: %w", errRequestNotSent, err)
 			}
 			return 0, fmt.Errorf("RunPod could not be reached: %w", err)
 		}
@@ -170,13 +199,13 @@ func (r *RunPod) do(ctx context.Context, method, path string, body any, into any
 			return resp.StatusCode, err
 		}
 		switch {
-		case resp.StatusCode == 429 && attempt < 6:
+		case retry && resp.StatusCode == 429 && attempt < 6:
 			wait, _ := strconv.Atoi(resp.Header.Get("Retry-After"))
 			if err := r.sleep(ctx, time.Duration(max(wait, 2))*time.Second); err != nil {
 				return 0, err
 			}
 			continue
-		case resp.StatusCode >= 500 && method == "GET" && attempt < 3:
+		case retry && resp.StatusCode >= 500 && method == "GET" && attempt < 3:
 			if err := r.sleep(ctx, time.Duration(attempt+1)*3*time.Second); err != nil {
 				return 0, err
 			}
@@ -206,53 +235,115 @@ func (r *RunPod) do(ctx context.Context, method, path string, body any, into any
 
 // pods lists every pod on the account.
 func (r *RunPod) pods(ctx context.Context) ([]Pod, error) {
+	return r.podsWith(ctx, true)
+}
+
+func (r *RunPod) podsWith(ctx context.Context, retry bool) ([]Pod, error) {
 	var all []Pod
 	cursor := ""
-	for {
+	seenCursors := map[string]bool{}
+	for pageNum := 0; pageNum < 100; pageNum++ {
 		q := url.Values{"limit": {"1000"}}
 		if cursor != "" {
 			q.Set("cursor", cursor)
 		}
+		var raw json.RawMessage
+		var err error
+		if retry {
+			_, err = r.do(ctx, "GET", "/pods?"+q.Encode(), nil, &raw)
+		} else {
+			_, err = r.doOnce(ctx, "GET", "/pods?"+q.Encode(), nil, &raw)
+		}
+		if err != nil {
+			return nil, err
+		}
+		b := bytes.TrimSpace(raw)
+		if len(b) == 0 || b[0] != '{' {
+			return nil, &RunPodError{Status: 200, Detail: "expected JSON object in RunPod pods response"}
+		}
 		var page struct {
-			Pods       []Pod `json:"pods"`
+			Error      json.RawMessage `json:"error"`
+			Errors     json.RawMessage `json:"errors"`
+			Pods       json.RawMessage `json:"pods"`
 			Pagination struct {
 				NextCursor  string `json:"nextCursor"`
 				HasNextPage bool   `json:"hasNextPage"`
 			} `json:"pagination"`
 		}
-		if _, err := r.do(ctx, "GET", "/pods?"+q.Encode(), nil, &page); err != nil {
+		if err := json.Unmarshal(b, &page); err != nil {
 			return nil, err
 		}
-		all = append(all, page.Pods...)
-		if !page.Pagination.HasNextPage || page.Pagination.NextCursor == "" {
+		for _, er := range []json.RawMessage{page.Error, page.Errors} {
+			et := bytes.TrimSpace(er)
+			if len(et) > 0 && !bytes.Equal(et, []byte("null")) && !bytes.Equal(et, []byte(`""`)) && !bytes.Equal(et, []byte("[]")) && !bytes.Equal(et, []byte("false")) {
+				return nil, &RunPodError{Status: 200, Detail: strings.Trim(string(et), `"`)}
+			}
+		}
+		pb := bytes.TrimSpace(page.Pods)
+		if len(pb) == 0 || pb[0] != '[' {
+			return nil, &RunPodError{Status: 200, Detail: "missing pods array in RunPod inventory response"}
+		}
+		var pods []Pod
+		if err := json.Unmarshal(pb, &pods); err != nil {
+			return nil, err
+		}
+		all = append(all, pods...)
+		if !page.Pagination.HasNextPage {
 			return all, nil
 		}
+		if page.Pagination.NextCursor == "" {
+			return nil, fmt.Errorf("RunPod pods pagination returned hasNextPage=true with empty nextCursor")
+		}
+		if seenCursors[page.Pagination.NextCursor] || page.Pagination.NextCursor == cursor {
+			return nil, fmt.Errorf("RunPod pods pagination repeated cursor %q", page.Pagination.NextCursor)
+		}
+		seenCursors[page.Pagination.NextCursor] = true
 		cursor = page.Pagination.NextCursor
 	}
+	return all, fmt.Errorf("RunPod listed more than 100 pages of pods")
 }
 
 // create rents a pod. errNoRoom means RunPod has no machine of that kind free now. A
-// create that may or may not have gone through (the answer was lost) is looked for by its
-// name before anything is said, so that one is never rented twice.
-func (r *RunPod) create(ctx context.Context, spec NewPod) (*Pod, error) {
+// create that may or may not have gone through (the answer was lost or lacked an ID) is looked
+// for by its name before anything is said, skipping any pre-existing knownIDs.
+func (r *RunPod) create(ctx context.Context, spec NewPod, knownIDs map[string]bool) (*Pod, error) {
 	var pod Pod
-	status, err := r.do(ctx, "POST", "/pods", spec, &pod)
+	status, err := r.doOnce(ctx, "POST", "/pods", spec, &pod)
+	findCreated := func() *Pod {
+		pods, lerr := r.pods(ctx)
+		if lerr != nil {
+			return nil
+		}
+		var matched []*Pod
+		for i := range pods {
+			if pods[i].Name == spec.Name && pods[i].live() && !knownIDs[pods[i].ID] {
+				matched = append(matched, &pods[i])
+			}
+		}
+		if len(matched) == 1 {
+			return matched[0]
+		}
+		return nil
+	}
 	switch {
-	case err == nil && status == 201:
+	case err == nil && (status == 201 || status == 200) && pod.ID != "":
 		return &pod, nil
 	case err == nil:
-		return nil, fmt.Errorf("RunPod answered %d to a new pod, not 201", status)
+		if found := findCreated(); found != nil {
+			return found, nil
+		}
+		return nil, fmt.Errorf("RunPod answered %d to a new pod without a pod ID", status)
+	case errors.Is(err, errRequestNotSent):
+		return nil, fmt.Errorf("%w: %w", errRentNotSent, err)
 	case status == 400 || status == 403:
 		// 400: no machine fits; 403: this kind is not open to the account. Either way the
 		// next kind may do.
 		return nil, fmt.Errorf("%w (%v)", errNoRoom, err)
-	case status == 0 || status >= 500:
-		if pods, lerr := r.pods(ctx); lerr == nil {
-			for i := range pods {
-				if pods[i].Name == spec.Name && pods[i].live() {
-					return &pods[i], nil
-				}
-			}
+	case status >= 400 && status < 500 && status != http.StatusRequestTimeout:
+		return nil, fmt.Errorf("%w (%v)", errRentRejected, err)
+	case status == 0 || status == http.StatusRequestTimeout || status >= 500:
+		if found := findCreated(); found != nil {
+			return found, nil
 		}
 	}
 	return nil, err

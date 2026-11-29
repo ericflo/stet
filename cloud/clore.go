@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
@@ -45,15 +46,23 @@ func (m *cloreMarket) Caps() Caps { return Caps{Rents: true} }
 
 // cloreHours is how long Clore lets an order live, whatever becomes of the fleet: its own
 // backstop.
-const cloreHours = 3
+const cloreHours = 6
 
 // cloreEnvValue is the longest value Clore takes for one variable.
 const cloreEnvValue = 1536
 
 // do is a call to Clore, with its code read: anything but 0 is an error.
 func (m *cloreMarket) do(ctx context.Context, method, path string, body any, into func([]byte) error) error {
+	return m.doWithOpts(ctx, method, path, body, into, true)
+}
+
+func (m *cloreMarket) doOnce(ctx context.Context, method, path string, body any, into func([]byte) error) error {
+	return m.doWithOpts(ctx, method, path, body, into, false)
+}
+
+func (m *cloreMarket) doWithOpts(ctx context.Context, method, path string, body any, into func([]byte) error, retry bool) error {
 	var raw json.RawMessage
-	if _, err := m.a.do(ctx, method, path, body, &raw); err != nil {
+	if _, err := m.a.doWithOpts(ctx, method, path, nil, body, &raw, retry); err != nil {
 		return err
 	}
 	var c struct {
@@ -125,7 +134,7 @@ func clorePrice(perDay float64) float64 {
 func cloreOffer(s cloreServer, n Need) (Offer, bool) {
 	g := cloreGPU.FindStringSubmatch(s.Specs.GPU)
 	price := s.Price.OnDemand[cloreCurrency]
-	if s.Rented || g == nil || g[1] != "1" || price <= 0 || s.MRL < 2 || !cudaAtLeast(s.CUDA, n.MinCUDA) {
+	if s.Rented || g == nil || g[1] != "1" || !validRate(price) || s.MRL < 2 || !cudaAtLeast(s.CUDA, n.MinCUDA) {
 		return Offer{}, false
 	}
 	takes := false
@@ -152,7 +161,7 @@ func cloreOffer(s cloreServer, n Need) (Offer, bool) {
 	}
 	return Offer{
 		Market: "clore", Card: shortGPU(model), Model: model, Name: shortGPU(model), ID: strconv.FormatInt(s.ID, 10),
-		Maker: maker, MemoryGB: int(s.Specs.GPURAM + 0.5), Price: clorePrice(price), Ask: price, Stock: 1, CUDA: s.CUDA,
+		Maker: maker, MemoryGB: int(s.Specs.GPURAM + 0.5), Price: clorePrice(price), TransferCost: cloreOrderFee / expectedLife.Hours(), FixedCost: cloreOrderFee, Ask: price, Stock: 1, CUDA: s.CUDA,
 		Trust: "community", Region: s.Specs.Net.CC, Host: strconv.FormatInt(s.ID, 10), CPU: strings.TrimSpace(s.Specs.CPU),
 	}, true
 }
@@ -206,17 +215,37 @@ func splitEnv(env map[string]string, prefix, v string) []string {
 	return parts
 }
 
+// WaitBeforeRent paces consecutive Clore order creations before Fleet refreshes admission so
+// the 5-second inter-order delay never ages an already-approved admission snapshot. It reports
+// whether it waited so the caller can force a fresh post-wait admission read.
+func (m *cloreMarket) WaitBeforeRent(ctx context.Context) (bool, error) {
+	if m.lastOrder.IsZero() {
+		return false, nil
+	}
+	waited := false
+	if wait := 5*time.Second - time.Since(m.lastOrder); wait > 0 {
+		if err := m.sleep(ctx, wait); err != nil {
+			return false, err
+		}
+		waited = true
+	}
+	m.lastOrder = time.Time{}
+	return waited, nil
+}
+
 // Rent orders a server on demand, paid in USD-Blockchain, at the price it was offered at,
 // ended by Clore after cloreHours whatever becomes of the fleet. Clore does not say what order
 // it made: it is found among the account's by its server, made since it was asked for.
 func (m *cloreMarket) Rent(ctx context.Context, o Offer, l Launch) (*Rental, error) {
 	server, err := strconv.ParseInt(o.ID, 10, 64)
 	if err != nil {
-		return nil, fmt.Errorf("a Clore server's ID: %q", o.ID)
+		return nil, fmt.Errorf("%w: a Clore server's ID: %q", errRentRejected, o.ID)
 	}
-	if wait := 5*time.Second - time.Since(m.lastOrder); wait > 0 {
-		if err := m.sleep(ctx, wait); err != nil {
-			return nil, err
+	if !m.lastOrder.IsZero() {
+		if wait := 5*time.Second - time.Since(m.lastOrder); wait > 0 {
+			if err := m.sleep(ctx, wait); err != nil {
+				return nil, fmt.Errorf("%w: %w", errRentNotSent, err)
+			}
 		}
 	}
 	env, command := cloreScript(l.Script)
@@ -242,21 +271,38 @@ func (m *cloreMarket) Rent(ctx context.Context, o Offer, l Launch) (*Rental, err
 	}
 	asked := time.Now().Add(-time.Minute)
 	m.lastOrder = time.Now()
-	if err := m.do(ctx, "POST", "/create_order", body, nil); err != nil {
+	if err := m.doOnce(ctx, "POST", "/create_order", body, nil); err != nil {
+		if errors.Is(err, errRequestNotSent) {
+			return nil, fmt.Errorf("%w: %w", errRentNotSent, err)
+		}
 		var e *APIError
-		if errors.As(err, &e) && e.Status == 200 && strings.HasPrefix(e.Detail, "code 6") && !strings.Contains(e.Detail, "balance") {
-			return nil, fmt.Errorf("%w (%v)", errNoRoom, err)
+		if errors.As(err, &e) {
+			switch {
+			case e.Status == 200 && strings.HasPrefix(e.Detail, "code 6,") && !strings.Contains(e.Detail, "balance"):
+				return nil, fmt.Errorf("%w (%v)", errNoRoom, err)
+			case e.Status == 200 && (strings.HasPrefix(e.Detail, "code 2,") || strings.HasPrefix(e.Detail, "code 3,") || strings.HasPrefix(e.Detail, "code 4,") || strings.HasPrefix(e.Detail, "code 5,") || strings.HasPrefix(e.Detail, "code 6,")):
+				return nil, fmt.Errorf("%w (%v)", errRentRejected, err)
+			case e.Status >= 400 && e.Status < 500 && e.Status != http.StatusRequestTimeout:
+				return nil, fmt.Errorf("%w (%v)", errRentRejected, err)
+			}
 		}
 		return nil, err
 	}
 	for try := 0; try < 6; try++ {
 		rs, err := m.orders(ctx)
 		if err == nil {
+			var found []cloreRental
 			for _, r := range rs {
-				if r.server == server && !r.Created.Before(asked) && r.State != "gone" {
-					r.Rental.Name, r.Rental.State = l.Name, "starting"
-					return &r.Rental, nil
+				if r.server == server && (r.Created.IsZero() || !r.Created.Before(asked)) && r.State != "gone" && !l.KnownIDs[r.ID] {
+					found = append(found, r)
 				}
+			}
+			if len(found) == 1 {
+				found[0].Rental.Name, found[0].Rental.State = l.Name, "starting"
+				return &found[0].Rental, nil
+			}
+			if len(found) > 1 {
+				return nil, fmt.Errorf("Clore listed %d ambiguous untracked orders for server %d", len(found), server)
 			}
 		}
 		if err := m.sleep(ctx, 2*time.Second); err != nil {
@@ -289,7 +335,15 @@ type cloreRental struct {
 }
 
 func (m *cloreMarket) Rentals(ctx context.Context) ([]Rental, error) {
-	os, err := m.orders(ctx)
+	return m.rentalsWith(ctx, true)
+}
+
+func (m *cloreMarket) RentalsOnce(ctx context.Context) ([]Rental, error) {
+	return m.rentalsWith(ctx, false)
+}
+
+func (m *cloreMarket) rentalsWith(ctx context.Context, retry bool) ([]Rental, error) {
+	os, err := m.ordersWith(ctx, retry)
 	if err != nil {
 		return nil, err
 	}
@@ -302,14 +356,35 @@ func (m *cloreMarket) Rentals(ctx context.Context) ([]Rental, error) {
 
 // orders are the account's orders, with the server each is on.
 func (m *cloreMarket) orders(ctx context.Context) ([]cloreRental, error) {
-	var out struct {
-		Orders []cloreOrder `json:"orders"`
+	return m.ordersWith(ctx, true)
+}
+
+func (m *cloreMarket) ordersWith(ctx context.Context, retry bool) ([]cloreRental, error) {
+	var orders []cloreOrder
+	decode := func(raw []byte) error {
+		var out struct {
+			Orders json.RawMessage `json:"orders"`
+		}
+		if err := json.Unmarshal(raw, &out); err != nil {
+			return err
+		}
+		ob := bytes.TrimSpace(out.Orders)
+		if len(ob) == 0 || ob[0] != '[' {
+			return &APIError{Market: "clore", Status: 200, Detail: "missing orders array in inventory response"}
+		}
+		return json.Unmarshal(ob, &orders)
 	}
-	if err := m.do(ctx, "GET", "/my_orders", nil, func(raw []byte) error { return json.Unmarshal(raw, &out) }); err != nil {
+	var err error
+	if retry {
+		err = m.do(ctx, "GET", "/my_orders", nil, decode)
+	} else {
+		err = m.doOnce(ctx, "GET", "/my_orders", nil, decode)
+	}
+	if err != nil {
 		return nil, err
 	}
 	var rentals []cloreRental
-	for _, o := range out.Orders {
+	for _, o := range orders {
 		card := o.Specs.GPU
 		if g := cloreGPU.FindStringSubmatch(card); g != nil {
 			card = g[2]
@@ -319,8 +394,20 @@ func (m *cloreMarket) orders(ctx context.Context) ([]cloreRental, error) {
 			state = "gone"
 		}
 		status := map[bool]string{true: "expired", false: "active"}[o.Expired]
-		rentals = append(rentals, cloreRental{Rental{Market: "clore", ID: strconv.FormatInt(o.ID, 10), Card: shortGPU(card),
-			Price: o.Price / 24 * (1 + cloreFee), State: state, Status: status, Created: time.Unix(o.CT, 0),
+		host := ""
+		if o.SI > 0 {
+			host = strconv.FormatInt(o.SI, 10)
+		}
+		var created time.Time
+		if o.CT > 0 {
+			created = time.Unix(o.CT, 0)
+		}
+		price := 0.0
+		if (o.Currency == "" || o.Currency == cloreCurrency) && validRate(o.Price) {
+			price = o.Price / 24 * (1 + cloreFee)
+		}
+		rentals = append(rentals, cloreRental{Rental{Market: "clore", ID: strconv.FormatInt(o.ID, 10), Host: host, Card: shortGPU(card),
+			Price: price, BasePrice: price, State: state, Status: status, Created: created,
 			Phase: "order " + status, Detail: "order " + status + " (Clore says no more of it)"}, o.SI})
 	}
 	return rentals, nil
@@ -351,7 +438,9 @@ func (m *cloreMarket) sshTo(ctx context.Context, id string) (string, int, error)
 	return "", 0, errors.New("Clore does not list it")
 }
 
-// End cancels an order. One Clore no longer lists as active is gone already, and not an error.
+// End cancels an order. If /cancel_order fails, treat it as already ended only when Clore
+// positively lists this exact order ID as expired/gone in /my_orders; never treat omission from
+// a listing as proof of cancellation.
 func (m *cloreMarket) End(ctx context.Context, id string) error {
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
@@ -363,11 +452,10 @@ func (m *cloreMarket) End(ctx context.Context, id string) error {
 	}
 	if os, lerr := m.orders(ctx); lerr == nil {
 		for _, o := range os {
-			if o.ID == id && o.State != "gone" {
-				return err
+			if o.ID == id && o.State == "gone" {
+				return nil
 			}
 		}
-		return nil
 	}
 	return err
 }
