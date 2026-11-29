@@ -26,6 +26,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -85,6 +86,17 @@ type ExaminerConfig struct {
 // so an examiner rental never exceeds --max, --max-hourly, or --daily-budget. Zero MaxWorkers or
 // MaxHourly is honored as an explicit zero ceiling (no examiner rental permitted); AccountingErr
 // defers new rentals while still allowing teardown and timeout cleanup.
+// ExaminerAdmissionSnapshot is a live fleet admission snapshot returned by RefreshAdmission
+// right before renting an ephemeral examiner GPU so slow offer searches re-check slots, hourly
+// spend, concurrent examiners, and daily spend together.
+type ExaminerAdmissionSnapshot struct {
+	LiveWorkers    int
+	HourlyWorkers  float64
+	ExaminerLive   int
+	ExaminerHourly float64
+	SpentToday     float64
+}
+
 type ExaminerBudget struct {
 	LiveWorkers       int
 	MaxWorkers        int
@@ -93,7 +105,8 @@ type ExaminerBudget struct {
 	SpentToday        float64
 	DailyBudget       float64
 	AccountingErr     error
-	CurrentSpentToday func() (float64, error) // optional fresh today-spend reader recomputed after cleanup, before rent
+	CurrentSpentToday func() (float64, error)                   // optional fresh today-spend reader recomputed after cleanup, before rent
+	RefreshAdmission  func() (ExaminerAdmissionSnapshot, error) // optional unified pre-rent refresh (workers + examiners + daily spend)
 }
 
 // ExaminerOffer is one eligible 1x RTX 5090 offer on Vast.ai.
@@ -338,6 +351,26 @@ type examinerState struct {
 	Segments              []billingSegment             `json:"segments,omitempty"`
 	PendingSpends         []podRecord                  `json:"pending_spends,omitempty"`
 	Unresolved            []ExaminerInstance           `json:"unresolved,omitempty"`
+	BillingSupported      bool                         `json:"billing_supported,omitempty"`
+}
+
+func examinerBillingSupportedPath(home string) string {
+	return filepath.Join(home, "examiner-billing-supported")
+}
+
+func hasExaminerBillingSupported(home string) bool {
+	if home == "" {
+		return false
+	}
+	_, err := os.Stat(examinerBillingSupportedPath(home))
+	return err == nil
+}
+
+func markExaminerBillingSupported(home string) {
+	if home == "" {
+		return
+	}
+	_ = os.WriteFile(examinerBillingSupportedPath(home), []byte("1\n"), 0o600)
 }
 
 func (s examinerState) transferState() transferState {
@@ -449,6 +482,10 @@ func (s *examinerState) applyBillingPod(p podRecord) {
 // into a fresh provider listing observation and advances running / stopped / offline billing
 // segments through `now`.
 func observeExaminerPoll(prev *ExaminerInstance, saved *examinerState, cur *ExaminerInstance, now time.Time) {
+	observeExaminerPollAt(prev, saved, cur, now, time.Time{}, time.Time{})
+}
+
+func observeExaminerPollAt(prev *ExaminerInstance, saved *examinerState, cur *ExaminerInstance, now, providerStopAt, providerResumedAt time.Time) {
 	if cur == nil {
 		return
 	}
@@ -530,11 +567,32 @@ func observeExaminerPoll(prev *ExaminerInstance, saved *examinerState, cur *Exam
 	} else if cur.Offline {
 		pod.DiskCostUnknown = false
 	}
+	if cur.State == "gone" || cur.State == "ended" {
+		// Provider explicitly confirmed terminal status: preserve prior confirmed stopped/offline
+		// billing segments without retroactively marking running compute through now, and freeze
+		// the first terminal confirmation timestamp.
+		cur.Price = pod.Cost
+		cur.DiskCost = pod.DiskCost
+		cur.DiskCostUnknown = pod.DiskCostUnknown
+		cur.Unconfirmed = false
+		cur.Stopped = pod.Stopped
+		cur.Offline = pod.Offline
+		cur.StoppedAt = pod.StoppedAt
+		cur.StoppedSeen = pod.StoppedSeen
+		cur.ResumeAt = pod.ResumeAt
+		cur.Segments = cloneBillingSegments(pod.Segments)
+		if prev != nil && (prev.State == "gone" || prev.State == "ended") && !prev.ObservedLiveAt.IsZero() && !prev.ObservedLiveAt.After(now) {
+			cur.ObservedLiveAt = prev.ObservedLiveAt
+		} else if cur.ObservedLiveAt.IsZero() || cur.ObservedLiveAt.After(now) {
+			cur.ObservedLiveAt = now
+		}
+		return
+	}
 	if cur.State == "stopped" {
 		offline := cur.Offline || strings.EqualFold(strings.TrimSpace(cur.Status), "offline")
-		pod.markStoppedStateAt(now, time.Time{}, offline)
+		pod.markStoppedStateAt(now, providerStopAt, offline)
 	} else {
-		pod.markLiveAt(now, time.Time{})
+		pod.markLiveAt(now, providerResumedAt)
 	}
 	cur.Price = pod.Cost
 	cur.Unconfirmed = false
@@ -986,7 +1044,8 @@ func snapshotFromStateWithDatedResolvedExtra(
 		if effID != "" && spentHasExaminer(home, effID) {
 			seenLive[effID] = true
 		} else {
-			live++
+			isTerminal := false
+			var termEndAt time.Time
 			obs := st.ObservedLiveAt
 			created := st.Created
 			rate := st.Price
@@ -1005,7 +1064,13 @@ func snapshotFromStateWithDatedResolvedExtra(
 			if effID != "" {
 				seenLive[effID] = true
 				if u, ok := findUnresolved(st.Unresolved, effID); ok {
-					if created.IsZero() && !u.Created.IsZero() {
+					if u.State == "ended" || u.State == "gone" {
+						isTerminal = true
+						if !u.ObservedLiveAt.IsZero() && !u.ObservedLiveAt.After(now) {
+							termEndAt = u.ObservedLiveAt
+						}
+					}
+					if !u.Created.IsZero() && (created.IsZero() || u.Created.Before(created)) {
 						created = u.Created
 					}
 					rate = higherValidRate(rate, u.Price)
@@ -1044,12 +1109,26 @@ func snapshotFromStateWithDatedResolvedExtra(
 					)
 				}
 				if ex, ok := extraByID[effID]; ok {
-					if created.IsZero() && !ex.Created.IsZero() {
+					if !ex.Created.IsZero() && (created.IsZero() || ex.Created.Before(created)) {
 						created = ex.Created
 					}
 					rate = higherValidRate(rate, ex.Price)
 					diskCost = nonNegMax(diskCost, ex.DiskCost)
-					if ex.State == "running" || ex.State == "starting" {
+					if ex.State == "ended" || ex.State == "gone" {
+						isTerminal = true
+						if !ex.ObservedLiveAt.IsZero() && !ex.ObservedLiveAt.After(now) {
+							termEndAt = ex.ObservedLiveAt
+						}
+						if ex.hasBillingHistory() && (!st.hasBillingHistory() || !st.latestBillingTime().After(ex.latestBillingTime())) {
+							stopped = ex.Stopped
+							offline = ex.Offline
+							unconfirmed = ex.Unconfirmed
+							stoppedAt = ex.StoppedAt
+							stoppedSeen = ex.StoppedSeen
+							resumeAt = ex.ResumeAt
+							segments = ex.Segments
+						}
+					} else if ex.State == "running" || ex.State == "starting" {
 						if stopped && !ex.Unconfirmed {
 							// Fresh live Vast listing shows the instance resumed running: override
 							// stale stopped/offline disk state immediately.
@@ -1062,6 +1141,16 @@ func snapshotFromStateWithDatedResolvedExtra(
 						} else if ex.ObservedLiveAt.After(obs) {
 							obs = ex.ObservedLiveAt
 						}
+					} else if ex.State == "stopped" && !ex.Unconfirmed && ex.hasBillingHistory() &&
+						(!st.hasBillingHistory() || !st.latestBillingTime().After(ex.latestBillingTime())) {
+						stopped = ex.Stopped
+						offline = ex.Offline
+						unconfirmed = false
+						stoppedAt = ex.StoppedAt
+						stoppedSeen = ex.StoppedSeen
+						resumeAt = ex.ResumeAt
+						segments = ex.Segments
+						diskCostUnknown = ex.DiskCostUnknown && !validRate(diskCost) && !offline
 					} else if ex.Unconfirmed {
 						unconfirmed = true
 					}
@@ -1091,13 +1180,27 @@ func snapshotFromStateWithDatedResolvedExtra(
 					}
 				}
 			}
-			h, computeAcc := examinerSnapshotBilling(
-				rate, diskCost, diskCostUnknown, transfer,
-				created, obs, stopped, offline, unconfirmed, stoppedAt, stoppedSeen, resumeAt, segments,
-				now, dayStart, timeout,
-			)
-			hourly += h
-			accrued += computeAcc + ts.dollarsBetween(transfer, transferEst, startForTransfer, dayStart, now, false)
+			if isTerminal {
+				endAt := termEndAt
+				if endAt.IsZero() || endAt.After(now) {
+					endAt = now
+				}
+				_, computeAcc := examinerSnapshotBilling(
+					rate, diskCost, diskCostUnknown, transfer,
+					created, endAt, stopped, offline, unconfirmed, stoppedAt, stoppedSeen, resumeAt, segments,
+					endAt, dayStart, timeout,
+				)
+				accrued += computeAcc + ts.dollarsBetween(transfer, transferEst, startForTransfer, dayStart, now, true)
+			} else {
+				live++
+				h, computeAcc := examinerSnapshotBilling(
+					rate, diskCost, diskCostUnknown, transfer,
+					created, obs, stopped, offline, unconfirmed, stoppedAt, stoppedSeen, resumeAt, segments,
+					now, dayStart, timeout,
+				)
+				hourly += h
+				accrued += computeAcc + ts.dollarsBetween(transfer, transferEst, startForTransfer, dayStart, now, false)
+			}
 		}
 	}
 	for _, u := range st.Unresolved {
@@ -1111,7 +1214,6 @@ func snapshotFromStateWithDatedResolvedExtra(
 		if ex, ok := extraByID[u.ID]; ok {
 			u = mergeExaminerInstance(u, ex)
 		}
-		live++
 		rate := u.Price
 		if !validRate(rate) {
 			rate = fallbackRate
@@ -1131,6 +1233,20 @@ func snapshotFromStateWithDatedResolvedExtra(
 				}
 			}
 		}
+		if u.State == "ended" || u.State == "gone" {
+			endAt := u.ObservedLiveAt
+			if endAt.IsZero() || endAt.After(now) {
+				endAt = now
+			}
+			_, computeAcc := examinerSnapshotBilling(
+				rate, u.DiskCost, u.DiskCostUnknown, transfer,
+				u.Created, endAt, u.Stopped, u.Offline, u.Unconfirmed, u.StoppedAt, u.StoppedSeen, u.ResumeAt, u.Segments,
+				endAt, dayStart, timeout,
+			)
+			accrued += computeAcc + ts.dollarsBetween(transfer, transferEst, startForTransfer, dayStart, now, true)
+			continue
+		}
+		live++
 		h, computeAcc := examinerSnapshotBilling(
 			rate, u.DiskCost, u.DiskCostUnknown, transfer,
 			u.Created, u.ObservedLiveAt, u.Stopped, u.Offline, u.Unconfirmed, u.StoppedAt, u.StoppedSeen, u.ResumeAt, u.Segments,
@@ -1318,6 +1434,7 @@ type Examiner struct {
 	upstream          string
 	lastProbeErr      string
 	blockedHourlyNeed float64 // cheapest valid examiner offer price blocked only by --max-hourly on last Reconcile
+	chargesSupported  atomic.Bool
 }
 
 func newExaminer(cfg ExaminerConfig, home string, prov ExaminerProvider, now func() time.Time, say func(string, ...any), dryRun bool) *Examiner {
@@ -2064,7 +2181,22 @@ func mergeExaminerInstance(prev, cur ExaminerInstance) ExaminerInstance {
 	cur.setTransferState(ts)
 	switch {
 	case cur.hasBillingHistory() && (!prev.hasBillingHistory() || !prev.latestBillingTime().After(cur.latestBillingTime())):
-		cur.Segments = cloneBillingSegments(cur.Segments)
+		freshStatelessStop := len(cur.Segments) == 0 ||
+			(len(cur.Segments) == 1 && !cur.Segments[0].Stopped && !cur.Created.IsZero() &&
+				cur.Segments[0].Start.Equal(cur.Created) && cur.Segments[0].End.Equal(cur.StoppedAt))
+		if prev.hasBillingHistory() && prev.Stopped && cur.Stopped && prev.Offline == cur.Offline &&
+			freshStatelessStop && cur.ResumeAt.IsZero() && !prev.StoppedAt.IsZero() && cur.StoppedAt.After(prev.StoppedAt) {
+			// Repeated stopped/offline observation constructed without prior segment history:
+			// preserve the start of the open stopped/offline interval and prior segments while
+			// advancing StoppedSeen to the latest confirmed observation.
+			cur.StoppedAt = prev.StoppedAt
+			if prev.StoppedSeen.After(cur.StoppedSeen) {
+				cur.StoppedSeen = prev.StoppedSeen
+			}
+			cur.Segments = cloneBillingSegments(prev.Segments)
+		} else {
+			cur.Segments = cloneBillingSegments(cur.Segments)
+		}
 	case prev.hasBillingHistory() && !cur.hasBillingHistory() && cur.State != "" && !cur.ObservedLiveAt.IsZero():
 		observeExaminerPoll(&prev, nil, &cur, cur.ObservedLiveAt)
 	case prev.hasBillingHistory():
@@ -3411,6 +3543,43 @@ func (e *Examiner) enforceOwnedTimeouts(ctx context.Context, owned []ExaminerIns
 	for _, inst := range owned {
 		matchesSaved := (saved.InstanceID != "" && inst.ID == saved.InstanceID) ||
 			(saved.ReservedLabel != "" && inst.Label == saved.ReservedLabel)
+		if inst.State == "gone" || inst.State == "ended" {
+			// Provider already confirmed this instance destroyed: retire/freeze its spend
+			// immediately without requiring EndExaminer or waiting for --examiner-timeout.
+			if inst.ID == saved.InstanceID {
+				foundSaved = true
+			}
+			if e.dryRun {
+				continue
+			}
+			endedAt := inst.ObservedLiveAt
+			if endedAt.IsZero() || endedAt.After(now) {
+				endedAt = now
+			}
+			var fallbackStart time.Time
+			fallbackPrice := 0.0
+			rid := ""
+			if matchesSaved {
+				fallbackStart = saved.Created
+				fallbackPrice, _ = examinerObservedRate(saved.Price, saved.DiskCost, inst)
+				mergeSavedTransferIntoInstance(saved, &inst, endedAt)
+				rid = saved.RoundID
+			} else if !hadUnresolved[inst.ID] {
+				normalizeFreshExaminerTransfer(&inst, endedAt)
+			}
+			rec := e.buildEndedFromInstance(inst, fallbackStart, fallbackPrice, endedAt, rid, "provider confirmed examiner destroyed")
+			if logDeferred {
+				if _, rerr := e.recordSpend(rec); rerr != nil && firstErr == nil {
+					firstErr = fmt.Errorf("recording destroyed examiner spend for %s: %w", inst.ID, rerr)
+				}
+			} else {
+				if _, cerr := e.recordClosingPending(&saved, rec, matchesSaved, nil); cerr != nil && firstErr == nil {
+					firstErr = cerr
+				}
+			}
+			endedIDs[inst.ID] = true
+			continue
+		}
 		if inst.ID == saved.InstanceID {
 			foundSaved = true
 			e.noteSavedBilling(&saved, inst)
@@ -3603,10 +3772,48 @@ func (e *Examiner) syncDatedCharges(ctx context.Context, saved *examinerState, i
 	todayKey := startOfDay(now).Format("2006-01-02")
 	var byContract map[string]map[string]dayTransferCharge
 	var err error
+	supportPersisted := false
 	if tcDetailed, ok := e.prov.(transferChargesDetailedLookup); ok {
+		if hasExaminerBillingSupported(e.home) {
+			e.chargesSupported.Store(true)
+		}
+		if saved != nil {
+			if saved.BillingSupported || len(saved.DatedTransfer) > 0 {
+				e.chargesSupported.Store(true)
+			}
+			for _, u := range saved.Unresolved {
+				if len(u.DatedTransfer) > 0 {
+					e.chargesSupported.Store(true)
+					break
+				}
+			}
+			for _, p := range saved.PendingSpends {
+				if len(p.DatedTransfer) > 0 {
+					e.chargesSupported.Store(true)
+					break
+				}
+			}
+		}
+		if e.chargesSupported.Load() {
+			if cs, ok := e.prov.(interface{ MarkChargesSupported() }); ok {
+				cs.MarkChargesSupported()
+			}
+		}
 		res, derr := tcDetailed.TransferChargesDetailed(ctx, from, now)
 		byContract = res.ByContract
-		if !res.Unsupported && !res.CompleteDays[todayKey] {
+		if !res.Unsupported && (res.Supported || len(res.CompleteDays) > 0 || len(res.ByContract) > 0) {
+			e.chargesSupported.Store(true)
+			if !e.dryRun {
+				markExaminerBillingSupported(e.home)
+			}
+			if saved != nil && !saved.BillingSupported {
+				saved.BillingSupported = true
+				supportPersisted = true
+			}
+		}
+		if res.Unsupported && e.chargesSupported.Load() {
+			err = errors.New("provider billing endpoint returned unsupported after previously working")
+		} else if !res.Unsupported && !res.CompleteDays[todayKey] {
 			err = res.DayErrors[todayKey]
 			if err == nil {
 				err = derr
@@ -3614,11 +3821,26 @@ func (e *Examiner) syncDatedCharges(ctx context.Context, saved *examinerState, i
 		}
 	} else {
 		byContract, err = tcLookup.TransferCharges(ctx, from, now)
+		if err == nil {
+			e.chargesSupported.Store(true)
+			if !e.dryRun {
+				markExaminerBillingSupported(e.home)
+			}
+			if saved != nil && !saved.BillingSupported {
+				saved.BillingSupported = true
+				supportPersisted = true
+			}
+		}
+	}
+	if supportPersisted && !e.dryRun {
+		e.mu.Lock()
+		e.state.BillingSupported = true
+		e.mu.Unlock()
 	}
 	if len(byContract) == 0 {
-		return false, err
+		return supportPersisted && saved != nil && (saved.InstanceID != "" || saved.PendingRent || len(saved.Unresolved) > 0 || len(saved.PendingSpends) > 0), err
 	}
-	stateChanged := false
+	stateChanged := supportPersisted && saved != nil && (saved.InstanceID != "" || saved.PendingRent || len(saved.Unresolved) > 0 || len(saved.PendingSpends) > 0)
 	for i := range insts {
 		if days := byContract[insts[i].ID]; len(days) > 0 {
 			ts := insts[i].transferState().clone()
@@ -3720,6 +3942,7 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 	}
 	insts := filterOwnedExaminers(rawInsts, owner, saved.InstanceID, saved.ReservedLabel)
 	now := e.now()
+	listedAt := now
 	listedIDs := make(map[string]bool, len(insts))
 	hadUnresolved := make(map[string]bool, len(prevUnresolved))
 	for _, u := range prevUnresolved {
@@ -3854,6 +4077,37 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 		for _, inst := range insts {
 			matchesSaved := (saved.InstanceID != "" && inst.ID == saved.InstanceID) ||
 				(saved.ReservedLabel != "" && inst.Label == saved.ReservedLabel)
+			if inst.State == "gone" || inst.State == "ended" {
+				if e.dryRun {
+					continue
+				}
+				endedAt := inst.ObservedLiveAt
+				if endedAt.IsZero() || endedAt.After(now) {
+					endedAt = now
+				}
+				var fallbackStart time.Time
+				fallbackPrice := 0.0
+				rid := ""
+				if matchesSaved {
+					fallbackStart = saved.Created
+					fallbackPrice, _ = examinerObservedRate(saved.Price, saved.DiskCost, inst)
+					mergeSavedTransferIntoInstance(saved, &inst, endedAt)
+					rid = saved.RoundID
+					endedSaved = true
+				} else if !hadUnresolved[inst.ID] {
+					normalizeFreshExaminerTransfer(&inst, endedAt)
+				}
+				rec := e.buildEndedFromInstance(inst, fallbackStart, fallbackPrice, endedAt, rid, "provider confirmed examiner destroyed")
+				flushed, cerr := e.recordClosingPending(&saved, rec, matchesSaved, loadErr)
+				if cerr != nil && spendErr == nil {
+					spendErr = cerr
+				}
+				if matchesSaved {
+					wasReady, wasUpstream = false, ""
+				}
+				endedQueue = append(endedQueue, endedRecord{rec: rec, endedAt: endedAt, flushedToJournal: flushed})
+				continue
+			}
 			if e.dryRun {
 				e.say("would end examiner GPU (machine %s): no open round needs an exam", inst.ID)
 				continue
@@ -4086,12 +4340,45 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 			active = &insts[i]
 			continue
 		}
+		matchesSaved := (saved.InstanceID != "" && inst.ID == saved.InstanceID) ||
+			(saved.ReservedLabel != "" && inst.Label == saved.ReservedLabel)
+		if inst.State == "gone" || inst.State == "ended" {
+			// Provider already confirmed this instance destroyed: retire its spend immediately
+			// without calling EndExaminer or placing it in Unresolved (which would block new creates).
+			if e.dryRun {
+				continue
+			}
+			endedAt := inst.ObservedLiveAt
+			if endedAt.IsZero() || endedAt.After(now) {
+				endedAt = now
+			}
+			var fallbackStart time.Time
+			fallbackPrice := 0.0
+			rid := ""
+			if matchesSaved {
+				fallbackStart = saved.Created
+				fallbackPrice, _ = examinerObservedRate(saved.Price, saved.DiskCost, inst)
+				mergeSavedTransferIntoInstance(saved, &inst, endedAt)
+				rid = saved.RoundID
+				endedSaved = true
+			} else if !hadUnresolved[inst.ID] {
+				normalizeFreshExaminerTransfer(&inst, endedAt)
+			}
+			rec := e.buildEndedFromInstance(inst, fallbackStart, fallbackPrice, endedAt, rid, "provider confirmed examiner destroyed")
+			flushed, cerr := e.recordClosingPending(&saved, rec, matchesSaved, loadErr)
+			if cerr != nil && spendErr == nil {
+				spendErr = cerr
+			}
+			if matchesSaved {
+				wasReady, wasUpstream = false, ""
+			}
+			endedQueue = append(endedQueue, endedRecord{rec: rec, endedAt: endedAt, flushedToJournal: flushed})
+			continue
+		}
 		if e.dryRun {
 			e.say("would end stray examiner GPU (machine %s, state %s)", inst.ID, inst.State)
 			continue
 		}
-		matchesSaved := (saved.InstanceID != "" && inst.ID == saved.InstanceID) ||
-			(saved.ReservedLabel != "" && inst.Label == saved.ReservedLabel)
 		if cerr := e.ensureClosingTracked(inst, &saved, matchesSaved, hadUnresolved[inst.ID], now, loadErr); cerr != nil && spendErr == nil {
 			spendErr = cerr
 		}
@@ -4435,14 +4722,55 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 		e.say("not renting examiner GPU for %s: %d machines already live and --max is %d; waiting for a slot", needRound, budget.LiveWorkers, budget.MaxWorkers)
 		return nil
 	}
-	currentSpentToday := func(at time.Time) (float64, error) {
+	justEndedIDs := map[string]bool{}
+	for _, er := range endedQueue {
+		if er.rec.ID != "" {
+			justEndedIDs[er.rec.ID] = true
+		}
+	}
+	lastExLive := 0
+	lastExHourly := 0.0
+	refreshAdmission := func(at time.Time) (ExaminerAdmissionSnapshot, error) {
+		if budget.RefreshAdmission != nil {
+			snap, err := budget.RefreshAdmission()
+			if err != nil {
+				e.say("not renting examiner GPU for %s: fleet accounting unavailable (%v)", needRound, err)
+				return ExaminerAdmissionSnapshot{}, err
+			}
+			return snap, nil
+		}
 		if budget.CurrentSpentToday != nil {
 			freshSpent, err := budget.CurrentSpentToday()
 			if err != nil {
 				e.say("not renting examiner GPU for %s: fleet accounting unavailable (%v)", needRound, err)
-				return 0, err
+				return ExaminerAdmissionSnapshot{}, err
 			}
-			return freshSpent, nil
+			return ExaminerAdmissionSnapshot{
+				LiveWorkers:   budget.LiveWorkers,
+				HourlyWorkers: budget.HourlyNow,
+				SpentToday:    freshSpent,
+			}, nil
+		}
+		if listedAt.IsZero() || at.Sub(listedAt) >= billingStaleAfter || !startOfDay(at).Equal(startOfDay(listedAt)) {
+			freshRaw, lerr := e.prov.ListExaminers(ctx)
+			if lerr != nil {
+				e.say("not renting examiner GPU for %s: listing examiner instances before rent failed (%v)", needRound, lerr)
+				return ExaminerAdmissionSnapshot{}, fmt.Errorf("listing examiner instances before rent: %w", lerr)
+			}
+			listedAt = at
+			lastExLive = 0
+			lastExHourly = 0
+			for _, ex := range filterOwnedExaminers(freshRaw, owner, saved.InstanceID, saved.ReservedLabel) {
+				if ex.State == "gone" || ex.State == "ended" || justEndedIDs[ex.ID] || spentHasExaminer(e.home, ex.ID) {
+					continue
+				}
+				lastExLive++
+				if validRate(ex.Price) {
+					lastExHourly += ex.Price
+				} else {
+					lastExHourly += e.fallbackHourlyRate()
+				}
+			}
 		}
 		if chargesSyncedAt.IsZero() || at.Sub(chargesSyncedAt) >= billingStaleAfter || !startOfDay(at).Equal(startOfDay(chargesSyncedAt)) {
 			retryInsts := make([]ExaminerInstance, len(endedTracks))
@@ -4478,15 +4806,28 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 		tot := max(0, budget.SpentToday-preAccrued) + endedToday + extraEnded + postAccrued
 		if budget.DailyBudget > 0 && tot < budget.DailyBudget && chargesSyncErr != nil && (chargesSyncedAt.IsZero() || at.Sub(chargesSyncedAt) >= billingStaleAfter || !startOfDay(at).Equal(startOfDay(chargesSyncedAt))) {
 			if curSt.InstanceID != "" || len(curSt.Unresolved) > 0 || len(curSt.PendingSpends) > 0 || len(endedQueue) > 0 || len(endedTracks) > 0 {
-				return 0, &billingCoverageError{Market: "vast", Err: chargesSyncErr}
+				return ExaminerAdmissionSnapshot{}, &billingCoverageError{Market: "vast", Err: chargesSyncErr}
 			}
 		}
-		return tot, nil
+		return ExaminerAdmissionSnapshot{
+			LiveWorkers:    budget.LiveWorkers,
+			HourlyWorkers:  budget.HourlyNow,
+			ExaminerLive:   lastExLive,
+			ExaminerHourly: lastExHourly,
+			SpentToday:     tot,
+		}, nil
 	}
-	spentToday, err := currentSpentToday(e.now())
+	initSnap, err := refreshAdmission(e.now())
 	if err != nil {
 		return err
 	}
+	budget.LiveWorkers = initSnap.LiveWorkers
+	budget.HourlyNow = initSnap.HourlyWorkers
+	if initSnap.ExaminerLive > 0 {
+		e.say("not renting examiner GPU for %s: owned examiner already active (%d live)", needRound, initSnap.ExaminerLive)
+		return nil
+	}
+	spentToday := initSnap.SpentToday
 	if budget.DailyBudget > 0 && spentToday >= budget.DailyBudget {
 		e.say("not renting examiner GPU for %s: about $%.2f spent today, and the daily budget is $%.2f", needRound, spentToday, budget.DailyBudget)
 		return nil
@@ -4654,16 +4995,30 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 		return nil
 	}
 	if e.dryRun {
-		spentNow, serr := currentSpentToday(e.now())
+		snapNow, serr := refreshAdmission(e.now())
 		if serr != nil {
 			return serr
 		}
+		budget.LiveWorkers = snapNow.LiveWorkers
+		budget.HourlyNow = snapNow.HourlyWorkers
+		if snapNow.ExaminerLive > 0 {
+			e.say("not renting examiner GPU for %s: owned examiner already active (%d live)", needRound, snapNow.ExaminerLive)
+			return nil
+		}
+		if budget.MaxWorkers > 0 && snapNow.LiveWorkers+snapNow.ExaminerLive >= budget.MaxWorkers {
+			e.say("not renting examiner GPU for %s: %d machines already live and --max is %d; waiting for a slot", needRound, snapNow.LiveWorkers+snapNow.ExaminerLive, budget.MaxWorkers)
+			return nil
+		}
+		spentNow := snapNow.SpentToday
 		if budget.DailyBudget > 0 && spentNow >= budget.DailyBudget {
 			e.say("not renting examiner GPU for %s: about $%.2f spent today, and the daily budget is $%.2f", needRound, spentNow, budget.DailyBudget)
 			return nil
 		}
 		findDryRun := func(list []ExaminerOffer) (ExaminerOffer, bool) {
 			for _, off := range list {
+				if budget.MaxHourly > 0 && budget.HourlyNow+snapNow.ExaminerHourly+off.effectiveHourly() > budget.MaxHourly+1e-9 {
+					continue
+				}
 				transfer := nonNegMax(off.TransferDollars, 0)
 				if budget.DailyBudget > 0 && transfer > 0 && spentNow+transfer > budget.DailyBudget+1e-9 {
 					continue
@@ -4684,10 +5039,21 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 					break
 				}
 				curTier = nextTier
-				spentNow, serr = currentSpentToday(e.now())
+				snapNow, serr = refreshAdmission(e.now())
 				if serr != nil {
 					return serr
 				}
+				budget.LiveWorkers = snapNow.LiveWorkers
+				budget.HourlyNow = snapNow.HourlyWorkers
+				if snapNow.ExaminerLive > 0 {
+					e.say("not renting examiner GPU for %s: owned examiner already active (%d live)", needRound, snapNow.ExaminerLive)
+					return nil
+				}
+				if budget.MaxWorkers > 0 && snapNow.LiveWorkers+snapNow.ExaminerLive >= budget.MaxWorkers {
+					e.say("not renting examiner GPU for %s: %d machines already live and --max is %d; waiting for a slot", needRound, snapNow.LiveWorkers+snapNow.ExaminerLive, budget.MaxWorkers)
+					return nil
+				}
+				spentNow = snapNow.SpentToday
 				if spentNow >= budget.DailyBudget {
 					e.say("not renting examiner GPU for %s: about $%.2f spent today, and the daily budget is $%.2f", needRound, spentNow, budget.DailyBudget)
 					return nil
@@ -4700,10 +5066,21 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 				if merr != nil {
 					return fmt.Errorf("searching Vast.ai RTX 5090 offers for examiner: %w", merr)
 				}
-				spentNow, serr = currentSpentToday(e.now())
+				snapNow, serr = refreshAdmission(e.now())
 				if serr != nil {
 					return serr
 				}
+				budget.LiveWorkers = snapNow.LiveWorkers
+				budget.HourlyNow = snapNow.HourlyWorkers
+				if snapNow.ExaminerLive > 0 {
+					e.say("not renting examiner GPU for %s: owned examiner already active (%d live)", needRound, snapNow.ExaminerLive)
+					return nil
+				}
+				if budget.MaxWorkers > 0 && snapNow.LiveWorkers+snapNow.ExaminerLive >= budget.MaxWorkers {
+					e.say("not renting examiner GPU for %s: %d machines already live and --max is %d; waiting for a slot", needRound, snapNow.LiveWorkers+snapNow.ExaminerLive, budget.MaxWorkers)
+					return nil
+				}
+				spentNow = snapNow.SpentToday
 				if spentNow >= budget.DailyBudget {
 					e.say("not renting examiner GPU for %s: about $%.2f spent today, and the daily budget is $%.2f", needRound, spentNow, budget.DailyBudget)
 					return nil
@@ -4741,10 +5118,25 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 				continue
 			}
 			attemptNow := e.now()
-			spentNow, serr := currentSpentToday(attemptNow)
+			snapNow, serr := refreshAdmission(attemptNow)
 			if serr != nil {
 				return serr
 			}
+			budget.LiveWorkers = snapNow.LiveWorkers
+			budget.HourlyNow = snapNow.HourlyWorkers
+			if snapNow.ExaminerLive > 0 {
+				e.say("not renting examiner GPU for %s: owned examiner already active (%d live)", needRound, snapNow.ExaminerLive)
+				return nil
+			}
+			if budget.MaxWorkers > 0 && snapNow.LiveWorkers+snapNow.ExaminerLive >= budget.MaxWorkers {
+				e.say("not renting examiner GPU for %s: %d machines already live and --max is %d; waiting for a slot", needRound, snapNow.LiveWorkers+snapNow.ExaminerLive, budget.MaxWorkers)
+				return nil
+			}
+			if budget.MaxHourly > 0 && snapNow.HourlyWorkers+snapNow.ExaminerHourly+off.effectiveHourly() > budget.MaxHourly+1e-9 {
+				skippedThisPass++
+				continue
+			}
+			spentNow := snapNow.SpentToday
 			if budget.DailyBudget > 0 && spentNow >= budget.DailyBudget {
 				e.say("not renting examiner GPU for %s: about $%.2f spent today, and the daily budget is $%.2f", needRound, spentNow, budget.DailyBudget)
 				return nil
@@ -4777,6 +5169,7 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 				TransferEstimated: transfer > 0,
 				Created:           attemptNow,
 				PendingSpends:     pendingCopy,
+				BillingSupported:  e.chargesSupported.Load(),
 			}
 			if err := e.writeStateFile(&reserved); err != nil {
 				return fmt.Errorf("saving pre-rental examiner.json: %w", err)
@@ -4837,6 +5230,7 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 				TransferDollars:   transfer,
 				TransferEstimated: transfer > 0,
 				Created:           attemptNow,
+				BillingSupported:  e.chargesSupported.Load(),
 			}
 			e.mu.Lock()
 			st.PendingSpends = clonePendingSpends(e.state.PendingSpends)
@@ -4865,10 +5259,21 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 			// Every offer in the current bandwidth tier was definitively unavailable (errNoRoom)
 			// or exceeded remaining daily transfer budget: advance to slower bandwidth tiers
 			// (500 -> 200 Mbps) while skipping offer IDs already tried in this pass.
-			freshSpent, serr := currentSpentToday(e.now())
+			freshSnap, serr := refreshAdmission(e.now())
 			if serr != nil {
 				return serr
 			}
+			budget.LiveWorkers = freshSnap.LiveWorkers
+			budget.HourlyNow = freshSnap.HourlyWorkers
+			if freshSnap.ExaminerLive > 0 {
+				e.say("not renting examiner GPU for %s: owned examiner already active (%d live)", needRound, freshSnap.ExaminerLive)
+				return nil
+			}
+			if budget.MaxWorkers > 0 && freshSnap.LiveWorkers+freshSnap.ExaminerLive >= budget.MaxWorkers {
+				e.say("not renting examiner GPU for %s: %d machines already live and --max is %d; waiting for a slot", needRound, freshSnap.LiveWorkers+freshSnap.ExaminerLive, budget.MaxWorkers)
+				return nil
+			}
+			freshSpent := freshSnap.SpentToday
 			if budget.DailyBudget > 0 && freshSpent >= budget.DailyBudget {
 				e.say("not renting examiner GPU for %s: about $%.2f spent today, and the daily budget is $%.2f", needRound, freshSpent, budget.DailyBudget)
 				return nil
@@ -4897,10 +5302,21 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 			// Non-tiered provider fallback: if spend accrued during the search/retries shrank the
 			// remaining daily budget and eliminated offers on transfer cost, re-query once tighter.
 			transferRequeried = true
-			freshSpent, serr := currentSpentToday(e.now())
+			freshSnap, serr := refreshAdmission(e.now())
 			if serr != nil {
 				return serr
 			}
+			budget.LiveWorkers = freshSnap.LiveWorkers
+			budget.HourlyNow = freshSnap.HourlyWorkers
+			if freshSnap.ExaminerLive > 0 {
+				e.say("not renting examiner GPU for %s: owned examiner already active (%d live)", needRound, freshSnap.ExaminerLive)
+				return nil
+			}
+			if budget.MaxWorkers > 0 && freshSnap.LiveWorkers+freshSnap.ExaminerLive >= budget.MaxWorkers {
+				e.say("not renting examiner GPU for %s: %d machines already live and --max is %d; waiting for a slot", needRound, freshSnap.LiveWorkers+freshSnap.ExaminerLive, budget.MaxWorkers)
+				return nil
+			}
+			freshSpent := freshSnap.SpentToday
 			if freshSpent < budget.DailyBudget {
 				if tighter := transferCapFor(freshSpent); tighter < maxTransfer-1e-9 {
 					maxTransfer = tighter
@@ -4926,10 +5342,17 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 		// Stale cheap offer(s) under current headroom stocked out (errNoRoom), and no other offer
 		// fit under effMaxPrice. Probe maxBudget excluding triedIDs so tick() can reclaim idle
 		// workers when a live offer exists under --max-hourly.
-		freshSpent, serr := currentSpentToday(e.now())
+		freshSnap, serr := refreshAdmission(e.now())
 		if serr != nil {
 			return serr
 		}
+		budget.LiveWorkers = freshSnap.LiveWorkers
+		budget.HourlyNow = freshSnap.HourlyWorkers
+		if freshSnap.ExaminerLive > 0 {
+			e.say("not renting examiner GPU for %s: owned examiner already active (%d live)", needRound, freshSnap.ExaminerLive)
+			return nil
+		}
+		freshSpent := freshSnap.SpentToday
 		if budget.DailyBudget > 0 && freshSpent >= budget.DailyBudget {
 			e.say("not renting examiner GPU for %s: about $%.2f spent today, and the daily budget is $%.2f", needRound, freshSpent, budget.DailyBudget)
 			return nil

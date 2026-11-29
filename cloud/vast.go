@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -27,11 +28,16 @@ import (
 
 const vastAPI = "https://console.vast.ai"
 
-type vastMarket struct{ a *api }
+type vastMarket struct {
+	a                *api
+	chargesSupported atomic.Bool
+}
 
 func newVast(base, key string) *vastMarket {
 	return &vastMarket{a: newAPI("vast", base, "Authorization", "Bearer "+key)}
 }
+
+func (m *vastMarket) MarkChargesSupported() { m.chargesSupported.Store(true) }
 
 func (m *vastMarket) Name() string { return "vast" }
 
@@ -617,10 +623,26 @@ func (m *vastMarket) Rentals(ctx context.Context) ([]Rental, error) {
 
 // Lookup verifies one Vast.ai instance directly by ID when a listing omits it.
 func (m *vastMarket) Lookup(ctx context.Context, id string) (*Rental, bool, error) {
+	return m.lookupWith(ctx, id, true)
+}
+
+// LookupOnce performs a single non-blocking per-ID lookup without retry or Retry-After sleeps so
+// background examiner reconciliation never stalls the fleet lock behind provider rate limits.
+func (m *vastMarket) LookupOnce(ctx context.Context, id string) (*Rental, bool, error) {
+	return m.lookupWith(ctx, id, false)
+}
+
+func (m *vastMarket) lookupWith(ctx context.Context, id string, retry bool) (*Rental, bool, error) {
 	var raw struct {
 		Instances json.RawMessage `json:"instances"`
 	}
-	status, err := m.a.do(ctx, "GET", "/api/v0/instances/"+url.PathEscape(id)+"/", nil, &raw)
+	var status int
+	var err error
+	if retry {
+		status, err = m.a.do(ctx, "GET", "/api/v0/instances/"+url.PathEscape(id)+"/", nil, &raw)
+	} else {
+		status, err = m.a.doOnce(ctx, "GET", "/api/v0/instances/"+url.PathEscape(id)+"/", nil, &raw)
+	}
 	if status == 404 {
 		return nil, false, nil
 	}
@@ -1239,7 +1261,7 @@ func (m *vastMarket) TransferChargesDetailed(ctx context.Context, from, to time.
 			if firstErr == nil {
 				firstErr = err
 			}
-			return datedChargesResult{ByContract: outMap, CompleteDays: completeDays, DayErrors: dayErrors}, firstErr
+			return datedChargesResult{ByContract: outMap, CompleteDays: completeDays, DayErrors: dayErrors, Supported: m.chargesSupported.Load()}, firstErr
 		}
 		after := ""
 		dayOK := true
@@ -1247,6 +1269,11 @@ func (m *vastMarket) TransferChargesDetailed(ctx context.Context, from, to time.
 		cursorLoopOrTrunc := false
 		seenTokens := map[string]bool{}
 		seenRowIDs := map[string]bool{}
+		seenContracts := map[string]bool{}
+		seenUnIDdContracts := map[string]bool{}
+		totalAcceptedRows := 0
+		allUnIDdTableWithContract := true
+		maxExpectedTotal := -1
 		dayMap := map[string]dayTransferCharge{}
 		page0Map := map[string]dayTransferCharge{}
 		addDayCharge := func(dst map[string]dayTransferCharge, cid, kind string, amount float64) {
@@ -1277,7 +1304,7 @@ func (m *vastMarket) TransferChargesDetailed(ctx context.Context, from, to time.
 			var raw json.RawMessage
 			status, err := m.a.doOnce(ctx, "GET", "/api/v0/charges?"+q.Encode(), nil, &raw)
 			if err != nil {
-				if !succeededAnyPage && page == 0 && day.Equal(toDay) &&
+				if !succeededAnyPage && !m.chargesSupported.Load() && page == 0 && day.Equal(toDay) &&
 					(status == http.StatusNotFound || status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented) {
 					return datedChargesResult{Unsupported: true}, nil
 				}
@@ -1289,7 +1316,7 @@ func (m *vastMarket) TransferChargesDetailed(ctx context.Context, from, to time.
 				if status == 0 || status == http.StatusTooManyRequests || status >= 500 || ctx.Err() != nil {
 					// Preserve verified non-looping pages fetched before this transient error.
 					mergeDayMap(dayKey, dayMap)
-					return datedChargesResult{ByContract: outMap, CompleteDays: completeDays, DayErrors: dayErrors}, firstErr
+					return datedChargesResult{ByContract: outMap, CompleteDays: completeDays, DayErrors: dayErrors, Supported: m.chargesSupported.Load()}, firstErr
 				}
 				break
 			}
@@ -1303,6 +1330,8 @@ func (m *vastMarket) TransferChargesDetailed(ctx context.Context, from, to time.
 				Success   *bool            `json:"success"`
 				Error     string           `json:"error"`
 				Msg       string           `json:"msg"`
+				Count     *int             `json:"count"`
+				Total     *int             `json:"total"`
 				Results   *[]vastChargeRow `json:"results"`
 				Charges   *[]vastChargeRow `json:"charges"`
 				NextToken *string          `json:"next_token"`
@@ -1322,6 +1351,18 @@ func (m *vastMarket) TransferChargesDetailed(ctx context.Context, from, to time.
 					}
 				} else if resp.Results == nil && resp.Charges == nil {
 					pageErr = fmt.Errorf("Vast.ai charges for %s omitted results/charges array", dayKey)
+				} else {
+					// Endpoint returned a valid HTTP 200 charges envelope: establish support so a
+					// subsequent transient 404 is treated as incomplete coverage, not unsupported.
+					succeededAnyPage = true
+					m.chargesSupported.Store(true)
+					if resp.Count != nil && *resp.Count < 0 {
+						pageErr = fmt.Errorf("Vast.ai charges for %s returned negative count %d", dayKey, *resp.Count)
+					} else if resp.Total != nil && *resp.Total < 0 {
+						pageErr = fmt.Errorf("Vast.ai charges for %s returned negative total %d", dayKey, *resp.Total)
+					} else if resp.Count != nil && resp.Total != nil && *resp.Count > *resp.Total {
+						pageErr = fmt.Errorf("Vast.ai charges for %s returned count=%d exceeding total=%d", dayKey, *resp.Count, *resp.Total)
+					}
 				}
 			}
 			// Validate cursor progression BEFORE accepting this page's rows so a self-repeating
@@ -1348,24 +1389,76 @@ func (m *vastMarket) TransferChargesDetailed(ctx context.Context, from, to time.
 				}
 				break
 			}
-			succeededAnyPage = true
-			if hasNextTok {
-				seenTokens[nextTok] = true
-			}
 			var rows []vastChargeRow
 			if resp.Results != nil && len(*resp.Results) > 0 {
 				rows = *resp.Results
 			} else if resp.Charges != nil && len(*resp.Charges) > 0 {
 				rows = *resp.Charges
 			}
+			pageMap := map[string]dayTransferCharge{}
+			pageContracts := map[string]bool{}
+			pageUnIDdContracts := map[string]bool{}
+			pageAbsentIDTableContracts := map[string]bool{}
+			pageRowIDs := map[string]bool{}
+			pageAllUnIDdTableWithContract := true
 			for _, row := range rows {
-				if idStr := strings.TrimSpace(string(row.ID)); idStr != "" && idStr != "null" && idStr != `""` && idStr != "0" {
-					if seenRowIDs[idStr] {
-						continue
-					}
-					seenRowIDs[idStr] = true
+				contractKey := strings.TrimSpace(row.Source)
+				if contractKey == "" && row.InstanceID > 0 {
+					contractKey = "instance-" + strconv.FormatInt(row.InstanceID, 10)
 				}
 				rowType := strings.ToLower(strings.TrimSpace(row.Type))
+				isTableRow := rowType == "instance" || len(row.Items) > 0
+				idStr := strings.TrimSpace(string(row.ID))
+				idAbsent := idStr == "" || idStr == "null" || idStr == `""`
+				hasExplicitID := !idAbsent && idStr != "0"
+				if hasExplicitID || !isTableRow || contractKey == "" {
+					pageAllUnIDdTableWithContract = false
+				}
+				if hasExplicitID {
+					if seenRowIDs[idStr] {
+						// Stalled/overlapping pagination re-serving an already-seen row ID across
+						// pages cannot mark the day complete (it may have dropped unseen contracts).
+						pageErr = fmt.Errorf("Vast.ai charges pagination for %s repeated row id %s across pages", dayKey, idStr)
+						cursorLoopOrTrunc = true
+						break
+					}
+					if pageRowIDs[idStr] {
+						// Duplicate explicit row ID within a single page cannot satisfy count/total
+						// (it may have displaced an unseen contract).
+						pageErr = fmt.Errorf("Vast.ai charges for %s repeated row id %s on page %d", dayKey, idStr, page)
+						cursorLoopOrTrunc = true
+						break
+					}
+					if contractKey != "" && seenUnIDdContracts[contractKey] {
+						// Earlier page returned an un-ID'd row for this contract; seeing it again
+						// on a later page (even with an ID) is ambiguous pagination.
+						pageErr = fmt.Errorf("Vast.ai charges pagination for %s repeated contract %q across pages after un-ID'd row", dayKey, contractKey)
+						cursorLoopOrTrunc = true
+						break
+					}
+					pageRowIDs[idStr] = true
+				} else if contractKey != "" && seenContracts[contractKey] {
+					// An un-ID'd row for a contract already returned on an earlier page
+					// indicates overlapping/ambiguous pagination; refuse to sum it into the
+					// monotonic durable ledger and fail coverage for this day.
+					pageErr = fmt.Errorf("Vast.ai charges pagination for %s repeated contract %q across pages without unique row id", dayKey, contractKey)
+					cursorLoopOrTrunc = true
+					break
+				} else if idAbsent && isTableRow && contractKey != "" && pageAbsentIDTableContracts[contractKey] {
+					// Duplicate un-ID'd per-contract table row within the same page.
+					pageErr = fmt.Errorf("Vast.ai charges for %s repeated un-ID'd table row for contract %q on page %d", dayKey, contractKey, page)
+					cursorLoopOrTrunc = true
+					break
+				}
+				if contractKey != "" {
+					pageContracts[contractKey] = true
+					if !hasExplicitID {
+						pageUnIDdContracts[contractKey] = true
+					}
+					if idAbsent && isTableRow {
+						pageAbsentIDTableContracts[contractKey] = true
+					}
+				}
 				cid := ""
 				if strings.HasPrefix(row.Source, "instance-") {
 					cid = strings.TrimSpace(strings.TrimPrefix(row.Source, "instance-"))
@@ -1389,20 +1482,60 @@ func (m *vastMarket) TransferChargesDetailed(ctx context.Context, from, to time.
 							sTS = row.Start
 						}
 						if vastChargeMatchesDay(sTS, eTS, row.Day, dayStart, nextDayStart) {
-							addDayCharge(dayMap, cid, it.Type, it.Amount)
-							if page == 0 {
-								addDayCharge(page0Map, cid, it.Type, it.Amount)
-							}
+							addDayCharge(pageMap, cid, it.Type, it.Amount)
 						}
 					}
 				} else if rowType == "bwd" || rowType == "bwu" {
 					if vastChargeMatchesDay(row.Start, row.End, row.Day, dayStart, nextDayStart) {
-						addDayCharge(dayMap, cid, rowType, row.Amount)
-						if page == 0 {
-							addDayCharge(page0Map, cid, rowType, row.Amount)
-						}
+						addDayCharge(pageMap, cid, rowType, row.Amount)
 					}
 				}
+			}
+			if pageErr == nil && resp.Count != nil {
+				if len(rows) != *resp.Count {
+					pageErr = fmt.Errorf("Vast.ai charges for %s reported count=%d but returned %d rows", dayKey, *resp.Count, len(rows))
+				} else if pageAllUnIDdTableWithContract && len(pageContracts) != *resp.Count {
+					pageErr = fmt.Errorf("Vast.ai charges for %s reported count=%d but returned %d distinct contracts", dayKey, *resp.Count, len(pageContracts))
+				}
+			}
+			if pageErr != nil {
+				dayOK = false
+				dayErrors[dayKey] = pageErr
+				if firstErr == nil {
+					firstErr = pageErr
+				}
+				break
+			}
+			if !pageAllUnIDdTableWithContract {
+				allUnIDdTableWithContract = false
+			}
+			totalAcceptedRows += len(rows)
+			if hasNextTok {
+				seenTokens[nextTok] = true
+			}
+			for idStr := range pageRowIDs {
+				seenRowIDs[idStr] = true
+			}
+			for ck := range pageContracts {
+				seenContracts[ck] = true
+			}
+			for ck := range pageUnIDdContracts {
+				seenUnIDdContracts[ck] = true
+			}
+			for cid, dv := range pageMap {
+				cur := dayMap[cid]
+				cur.Down += dv.Down
+				cur.Up += dv.Up
+				dayMap[cid] = cur
+				if page == 0 {
+					p0 := page0Map[cid]
+					p0.Down += dv.Down
+					p0.Up += dv.Up
+					page0Map[cid] = p0
+				}
+			}
+			if resp.Total != nil && *resp.Total > maxExpectedTotal {
+				maxExpectedTotal = *resp.Total
 			}
 			if !hasNextTok {
 				completedPages = true
@@ -1419,18 +1552,40 @@ func (m *vastMarket) TransferChargesDetailed(ctx context.Context, from, to time.
 				firstErr = truncErr
 			}
 		}
+		if dayOK && maxExpectedTotal >= 0 {
+			if totalAcceptedRows != maxExpectedTotal {
+				dayOK = false
+				if totalAcceptedRows > maxExpectedTotal {
+					cursorLoopOrTrunc = true
+				}
+				totErr := fmt.Errorf("Vast.ai charges for %s returned %d rows, expected total %d", dayKey, totalAcceptedRows, maxExpectedTotal)
+				dayErrors[dayKey] = totErr
+				if firstErr == nil {
+					firstErr = totErr
+				}
+			} else if allUnIDdTableWithContract && len(seenContracts) != maxExpectedTotal {
+				dayOK = false
+				cursorLoopOrTrunc = true
+				totErr := fmt.Errorf("Vast.ai charges for %s returned %d distinct contracts, expected total %d", dayKey, len(seenContracts), maxExpectedTotal)
+				dayErrors[dayKey] = totErr
+				if firstErr == nil {
+					firstErr = totErr
+				}
+			}
+		}
 		if dayOK {
 			mergeDayMap(dayKey, dayMap)
 			completeDays[dayKey] = true
 		} else if cursorLoopOrTrunc {
-			// On a cyclic or truncated cursor stream, preserve ONLY the single guaranteed-unrepeated
-			// page 0 so repeated un-ID'd rows across broken cursors can never poison durable ledgers.
+			// On a cyclic, duplicate-contract, or truncated cursor stream, preserve ONLY the single
+			// guaranteed-unrepeated page 0 so repeated un-ID'd rows across broken cursors can never
+			// poison durable max-watermark ledgers.
 			mergeDayMap(dayKey, page0Map)
 		} else {
 			mergeDayMap(dayKey, dayMap)
 		}
 	}
-	return datedChargesResult{ByContract: outMap, CompleteDays: completeDays, DayErrors: dayErrors}, firstErr
+	return datedChargesResult{ByContract: outMap, CompleteDays: completeDays, DayErrors: dayErrors, Supported: m.chargesSupported.Load()}, firstErr
 }
 
 func (m *vastMarket) EndExaminer(ctx context.Context, id string) error {
