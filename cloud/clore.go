@@ -132,6 +132,9 @@ func clorePrice(perDay float64) float64 {
 // currency used, with a driver new enough, CPU threads, memory and disk enough, a connection
 // that downloads quickly, and rentable for two hours at least.
 func cloreOffer(s cloreServer, n Need) (Offer, bool) {
+	if _, blocked := blockedRegion(s.Specs.Net.CC); blocked {
+		return Offer{}, false
+	}
 	g := cloreGPU.FindStringSubmatch(s.Specs.GPU)
 	price := s.Price.OnDemand[cloreCurrency]
 	if s.Rented || g == nil || g[1] != "1" || !validRate(price) || s.MRL < 2 || !cudaAtLeast(s.CUDA, n.MinCUDA) {

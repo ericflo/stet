@@ -81,6 +81,9 @@ type liumExecutor struct {
 // a secure node, free, that rents a GPU at a time, with a driver new enough, and its CPUs,
 // memory and disk shared out among its GPUs enough for one.
 func liumOffer(e liumExecutor, n Need) (Offer, bool) {
+	if _, blocked := blockedRegion(e.Location.CountryCode); blocked {
+		return Offer{}, false
+	}
 	gpus := max(e.GPUCount, 1)
 	if e.Tier != "secure" || e.AvailableGPUCount < 1 || e.FrequentRentFailures || !validRate(e.PricePerGPU) {
 		return Offer{}, false

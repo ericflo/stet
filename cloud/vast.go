@@ -401,6 +401,9 @@ func (m *vastMarket) Offers(ctx context.Context, n Need) ([]Offer, error) {
 		if o.NumGPUs != 1 {
 			continue
 		}
+		if _, blocked := blockedRegion(o.Geolocation); blocked {
+			continue
+		}
 		price, diskCost, dlCost, ok := vastOfferBreakdown(o, n.DiskGB, dlGB)
 		if !ok {
 			continue
@@ -1532,6 +1535,9 @@ func (m *vastMarket) ExaminerOffersByTier(ctx context.Context, maxPrice, maxTran
 		var offers []ExaminerOffer
 		for _, o := range rawOffers {
 			if o.NumGPUs != 1 {
+				continue
+			}
+			if _, blocked := blockedRegion(o.Geolocation); blocked {
 				continue
 			}
 			idStr := strconv.FormatInt(o.ID, 10)

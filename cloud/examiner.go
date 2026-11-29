@@ -2739,6 +2739,9 @@ func (e *Examiner) blockedHourly() float64 {
 func cheapestValidExaminerOffer(offers []ExaminerOffer, maxPrice, maxTransfer float64) float64 {
 	best := 0.0
 	for _, off := range offers {
+		if _, blocked := blockedRegion(off.Region); blocked {
+			continue
+		}
 		if !validRate(off.Price) {
 			continue
 		}
@@ -5520,6 +5523,9 @@ func (e *Examiner) Reconcile(ctx context.Context, w *Work, budget ExaminerBudget
 	filterFitting := func(raw []ExaminerOffer) []ExaminerOffer {
 		var out []ExaminerOffer
 		for _, off := range raw {
+			if _, blocked := blockedRegion(off.Region); blocked {
+				continue
+			}
 			if !validRate(off.Price) {
 				continue
 			}

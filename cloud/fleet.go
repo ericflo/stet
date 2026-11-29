@@ -7280,6 +7280,9 @@ func (f *Fleet) needOn(m Market) Need {
 // unfitReason explains why an offer's GPU cannot be trusted with a grade, hold one, or finish a
 // two-pass baseline grade inside the server's job lease, or returns "" when it is eligible.
 func (f *Fleet) unfitReason(c Offer) string {
+	if cc, blocked := blockedRegion(c.Region); blocked {
+		return fmt.Sprintf("blocked country/region %s (%q)", cc, c.Region)
+	}
 	if c.Maker != "NVIDIA" {
 		return fmt.Sprintf("non-NVIDIA maker %q", c.Maker)
 	}
