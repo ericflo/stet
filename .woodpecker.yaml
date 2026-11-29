@@ -75,7 +75,7 @@ steps:
   # Torch-dependent harness tests on CPU: exercises training divergence retries, baseline cache
   # isolation (public/full and CUDA/ROCm), and PyTorch grading helpers before image publication.
   - name: test-harness-torch
-    image: localhost:32000/epsilon-ci-uv313:main-20261119084320-fb19a1937e22@sha256:c295f6d2255fd808267c3e63cf3f8a0dcf3f14f0e5de5ef90556fea2c9321500
+    image: localhost:32000/epsilon-ci-uv313:main-20261128010825-1bc545742cc7@sha256:5b0da8fc994c1dc223c0d78819021152f5eb1fb4f11bdcf2e6709b0f4d529c06
     commands:
       - export HOME=/tmp/stet-home UV_CACHE_DIR=/tmp/stet-uv UV_LINK_MODE=copy
       - uv venv /tmp/stet-venv
