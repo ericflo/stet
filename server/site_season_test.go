@@ -3,7 +3,9 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -172,5 +174,54 @@ func TestTheChartsDrawNothingFromNothingAndTheGainOnEachPillarFromZero(t *testin
 	// The trainer reports its loss in natural-log units; the chart says it in bits.
 	if got := string(curveChart([][]float64{{1, 9}, {50, 6}, {100, 5.5}, {150, 5.2}})); !strings.Contains(got, "bits per token") || !strings.Contains(got, "loss 7.502") {
 		t.Error("the training curve is not in bits per token")
+	}
+}
+
+// The homepage places the click-to-play explainer above "How a round works", serves its
+// poster locally with immutable caching, and emits no <video> element until pressed.
+func TestHomeExplainerLoadsOnClickAboveHowARoundWorks(t *testing.T) {
+	w := newWorld(t)
+	code, home := w.page("/")
+	if code != 200 {
+		t.Fatalf("/: HTTP %d", code)
+	}
+	explainerAt := strings.Index(home, `id="explainer"`)
+	howAt := strings.Index(home, `id="how"`)
+	if explainerAt < 0 || howAt < 0 || explainerAt >= howAt {
+		t.Fatalf("explainer (%d) must appear before how (%d)", explainerAt, howAt)
+	}
+	if strings.Contains(home, "<video") {
+		t.Fatal("homepage rendered an eager <video> tag instead of a click-to-play facade")
+	}
+	for _, want := range []string{
+		`data-video="https://stet-explainer.neuralcolumn.com/stet-small.mp4"`,
+		`href="https://stet-explainer.neuralcolumn.com/"`,
+		`/static/explainer-poster.webp?v=`,
+		`/static/explainer-poster.jpg?v=`,
+		`loading="lazy"`,
+	} {
+		if !strings.Contains(home, want) {
+			t.Errorf("homepage is missing %q", want)
+		}
+	}
+	for path, wantType := range map[string]string{
+		"/static/explainer-poster.webp": "image/webp",
+		"/static/explainer-poster.jpg":  "image/jpeg",
+	} {
+		resp, err := http.Get(w.srv.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 200 || len(body) == 0 {
+			t.Fatalf("GET %s: HTTP %d (%d bytes)", path, resp.StatusCode, len(body))
+		}
+		if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, wantType) {
+			t.Errorf("GET %s: Content-Type = %q, want %q", path, ct, wantType)
+		}
+		if cc := resp.Header.Get("Cache-Control"); !strings.Contains(cc, "immutable") {
+			t.Errorf("GET %s: Cache-Control = %q, want immutable", path, cc)
+		}
 	}
 }

@@ -67,6 +67,72 @@
     if (again) again.addEventListener("click", play);
   }
 
+  // --- click-to-play video facades: load nothing until pressed ---
+  doc.querySelectorAll(".video-facade[data-video]").forEach(function (link) {
+    link.setAttribute("role", "button");
+  });
+  function mountVideo(frame, src, poster, fallbackHref) {
+    var v = doc.createElement("video");
+    v.src = src;
+    if (poster) v.poster = poster;
+    v.controls = true;
+    v.playsInline = true;
+    v.setAttribute("playsinline", "");
+    v.preload = "auto";
+    v.autoplay = true;
+    v.addEventListener("error", function () {
+      if (v.currentTime > 0) return;
+      var box = doc.createElement("div");
+      box.className = "video-err";
+      var msg = doc.createElement("p");
+      msg.textContent = "The video could not be loaded here.";
+      var cta = doc.createElement("div");
+      cta.className = "cta";
+      var retry = doc.createElement("button");
+      retry.type = "button";
+      retry.className = "btn";
+      retry.textContent = "Try again";
+      retry.addEventListener("click", function () { mountVideo(frame, src, poster, fallbackHref); });
+      var open = doc.createElement("a");
+      open.className = "btn ghost";
+      open.href = fallbackHref;
+      open.rel = "noopener";
+      open.textContent = "Open explainer page →";
+      cta.appendChild(retry);
+      cta.appendChild(open);
+      box.appendChild(msg);
+      box.appendChild(cta);
+      frame.replaceChildren(box);
+      retry.focus();
+    });
+    frame.replaceChildren(v);
+    v.focus();
+    var p = v.play();
+    if (p && typeof p.catch === "function") p.catch(function () {});
+  }
+  function activateVideo(facade) {
+    var frame = facade.closest("[data-video-frame]");
+    var src = facade.dataset.video;
+    if (!frame || !src) return;
+    var img = facade.querySelector("img");
+    var poster = img ? (img.currentSrc || img.getAttribute("src") || "") : "";
+    mountVideo(frame, src, poster, facade.getAttribute("href") || src);
+  }
+  doc.addEventListener("click", function (ev) {
+    if (ev.button !== 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+    var facade = ev.target.closest && ev.target.closest(".video-facade[data-video]");
+    if (!facade) return;
+    ev.preventDefault();
+    activateVideo(facade);
+  });
+  doc.addEventListener("keydown", function (ev) {
+    if (ev.key !== " ") return;
+    var facade = ev.target.closest && ev.target.closest(".video-facade[data-video]");
+    if (!facade) return;
+    ev.preventDefault();
+    activateVideo(facade);
+  });
+
   // --- the round diagram: its pencil strokes are drawn when it comes into view ---
   var diagrams = doc.querySelectorAll("[data-play]");
   if (diagrams.length && "IntersectionObserver" in window) {
