@@ -3,6 +3,6 @@
   "private": true,
   "description": "The agent harness this example curator runs. ./pack.sh turns it into harness.tar.zst.",
   "dependencies": {
-    "@earendil-works/pi-coding-agent": "1.5.2"
+    "@earendil-works/pi-coding-agent": "1.8.0"
   }
 }
