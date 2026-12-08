@@ -4,5 +4,8 @@
   "description": "The agent harness this example curator runs. ./pack.sh turns it into harness.tar.zst.",
   "dependencies": {
     "@earendil-works/pi-coding-agent": "1.8.0"
+  },
+  "overrides": {
+    "minimatch@>=11.0.6 <=11.0.9": "11.0.10"
   }
 }
