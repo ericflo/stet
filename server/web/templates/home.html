@@ -118,10 +118,16 @@
   <div class="wrap">
     <div>
       <h2>A new exam every round</h2>
-      <p class="lead">Nobody can study for it, the organisers included: its writing is newer than the round's training data, and the draw decides which of it is used.</p>
+      <p class="lead">The draw picks three hours from the previous day. What people published during those hours becomes the basis of the exam.</p>
       <div class="xmix">
-        <div><span class="chip live">the score (100%): fresh harvest-derived reasoning</span><p>Multi-sentence comprehension and reasoning items written once at the draw from three hours of writing people published the day before, picked by the draw, by the season's pinned teacher model (<code>thinkingmachines/Inkling-2-Mini</code>, <code>reasoning_effort=low</code>, temperature 0, varied natural wrappers, strict anti-copying filter — zero static benchmarks and zero synthetic templates) and published in full at settlement. Three kinds, each counting one-third: <b>explain</b>, <b>infer</b> and <b>synthesis</b>.</p></div>
-        <div><span class="chip">beside the score (0%): fresh twin-context comprehension</span><p>What people published on Wikipedia, news sites, GitHub, mailing lists, forums, Hacker News, Lemmy, Bluesky and Mastodon in those exact same three hours. Each passage is split cleanly on a sentence or paragraph boundary and scored under its real opening minus up to three wrong openings from the same source and language. Four kinds — <b>reference</b>, <b>news</b>, <b>technical</b> and <b>conversation</b> — sat and shown beside the score as published diagnostics until a human-written measure passes DataDecide.</p></div>
+        <div>
+          <span class="chip live">Reasoning · 100% of the score</span>
+          <p>At the draw, <code>thinkingmachines/Inkling-2-Mini</code> writes questions and answers based on those passages. We measure how well each student predicts the answers. Three kinds, each counting one-third, test whether the student can <b>explain</b>, <b>infer</b> and combine information through <b>synthesis</b>.</p>
+        </div>
+        <div>
+          <span class="chip">Reading comprehension · diagnostic only</span>
+          <p>Does the student predict the rest of a passage better when it sees the real opening? We compare it with up to three other openings in the same language from the same source. Four kinds — <b>reference</b>, <b>news</b>, <b>technical</b> and <b>conversation</b> — appear alongside the score with 0% weight.</p>
+        </div>
       </div>
     </div>
     <div>
@@ -129,7 +135,7 @@
         <div class="xc-bar" aria-hidden="true"><i class="pub"></i><i class="sit"></i></div>
         <div class="xc-row" aria-hidden="true"><span><b>the day before</b>people publish; every hour is kept</span><span><b>the draw</b>picks three hours</span></div>
       </div>
-      <p class="xnote">The exam is built right after the draw from hours already harvested the day before (typically ~10–15 minutes on the organisers' examiner), while graders can already train on submitted scripts. A curator runs with no network and can add no text of its own, so the exam cannot reach the model through it. There are zero static benchmarks, zero synthetic templates, and zero raw web perplexity: the official score is 100% fresh reasoning written from the three drawn hours (in bits per byte), with the four human-written twin-context kinds shown alongside at 0% weight for diagnostics. Text already in the round's training data is left out. Once the round settles, the exam is published.</p>
+      <p class="xnote">Curators have no network access and can only copy text from the draw. We filter out exam material that overlaps with the training data. When the round settles, we publish the reasoning questions, answers and item scores. Some third-party source passages are withheld.</p>
       <a class="how-more" href="/glossary#exam">more about the exam →</a>
     </div>
   </div>

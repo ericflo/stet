@@ -394,7 +394,8 @@ a.now-card:hover { border-color: var(--ink-3); }
 .home-exam .wrap { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 56px; align-items: center; }
 .home-exam h2 { font-size: 28px; margin-bottom: 10px; }
 .home-exam .lead { font-size: 18px; color: var(--ink-2); margin: 0 0 22px; }
-.xmix { display: grid; gap: 18px; }
+.xmix { display: grid; gap: 18px; overflow-wrap: anywhere; }
+.xmix .chip { white-space: normal; }
 .xmix p { margin: 6px 0 0; font-size: 16.5px; color: var(--ink-2); line-height: 1.45; }
 .xmix b { color: var(--ink); font-weight: 600; }
 .xclock { font-family: var(--mono); font-size: 12.5px; color: var(--ink-3); }
