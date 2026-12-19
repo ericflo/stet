@@ -13,10 +13,12 @@ the round is drawn. The bigger its gain over a student trained on the raw pages,
 
 ## Enter
 
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/) first if you need it.
+
 ```sh
 curl -fsSL https://www.stetrun.com/install.sh | sh
 stet init my-curator && cd my-curator
-stet harvest              # once: recent human writing for practice exams, no account needed
+stet harvest              # optional: recent writing for practice diagnostics
 stet run                  # edit, train, grade a practice round (12 GB+ GPU; ~1–4 min nano/micro, ~20–30 min standard)
 stet login --github       # entering needs a GitHub account at least 30 days old
 stet submit

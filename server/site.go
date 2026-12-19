@@ -1787,6 +1787,18 @@ else
   else
     wget -qO "$TMP/constraints.txt" "{{.Base}}/constraints.txt"
   fi
+  # vLLM 0.34's wheel caps setuptools below 81 on Python 3.13. Keep the
+  # season's patched version for this tested pair, including during prefetch.
+  # Other seasons and non-CUDA installs use ordinary dependency resolution.
+  install_stet() {
+    if [ "$EXTRAS" = "run,cuda" ] &&
+       grep -q '^vllm==0\.34\.0 ' "$TMP/constraints.txt" &&
+       grep -qx 'setuptools==84\.2\.1' "$TMP/constraints.txt"; then
+      printf '%s\n' 'setuptools==84.2.1' > "$TMP/cuda-overrides.txt"
+      set -- "$@" --overrides "$TMP/cuda-overrides.txt"
+    fi
+    "$@" "stet-cli[$EXTRAS] @ $WHEEL"
+  }
   if [ "${STET_UPGRADE:-}" = "1" ]; then
     # An upgrade replaces an install that works, and a verifier may be doing it with
     # nobody watching. So fetch and build everything first, in a scratch environment:
@@ -1799,7 +1811,7 @@ else
     if [ -n "$INDEX" ]; then
       set -- "$@" --index "$INDEX" --index-strategy unsafe-best-match
     fi
-    if ! "$@" "stet-cli[$EXTRAS] @ $WHEEL"; then
+    if ! install_stet "$@"; then
       rm -rf "$PRE"
       say "The new version could not be fetched whole. Nothing was changed."
       exit 1
@@ -1817,7 +1829,7 @@ else
   fi
   if [ "$EXTRAS" = "train" ]; then
     "$@" "stet-cli[train] @ $WHEEL"
-  elif ! "$@" "stet-cli[$EXTRAS] @ $WHEEL"; then
+  elif ! install_stet "$@"; then
     if [ "$EXTRAS" != "run" ]; then
       say ""
       say "The CUDA-accelerated extras could not be installed; retrying with the portable library set..."

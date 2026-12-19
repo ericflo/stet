@@ -366,7 +366,7 @@ func TestTheInstallerIsAScriptAShellAcceptsAndClearsUpAfterItself(t *testing.T) 
 // Review 16 P2 #6: with STET_GRADE_ONLY=1, a failure installing stet-cli[train] must fail cleanly
 // and NEVER fall back to stet-cli[run] or stet-cli[run,cuda]; upgrades with STET_GRADE_ONLY=1
 // must keep both prefetch and install strictly on [train].
-func TestInstallShGradeOnlyNeverEscalatesToCuratorExtras(t *testing.T) {
+func TestInstallShGradeOnlyAndCUDA(t *testing.T) {
 	pub, _ := newKey()
 	w := newWorld(t, pub)
 	if err := os.WriteFile(filepath.Join(w.app.cfg.FilesDir, "stet_cli-9.9.9-py3-none-any.whl"), []byte("a wheel"), 0o600); err != nil {
@@ -381,6 +381,10 @@ func TestInstallShGradeOnlyNeverEscalatesToCuratorExtras(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	code, constraints := w.page("/constraints.txt")
+	if code != 200 {
+		t.Fatal("could not read installer constraints")
+	}
 	runStub := func(t *testing.T, extraEnv []string, failToolInstall bool) (error, string) {
 		t.Helper()
 		binDir := t.TempDir()
@@ -389,15 +393,27 @@ func TestInstallShGradeOnlyNeverEscalatesToCuratorExtras(t *testing.T) {
 		if failToolInstall {
 			uvFail = `if [ "${1:-}" = "tool" ]; then exit 1; fi`
 		}
-		uvScript := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\n%s\nexit 0\n", logFile, uvFail)
+		uvScript := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+%s
+while [ $# -gt 0 ]; do
+  if [ "$1" = --overrides ]; then
+    [ "$(cat "$2")" = setuptools==84.2.1 ] || exit 2
+  fi
+  shift
+done
+`, logFile, uvFail)
 		if err := os.WriteFile(filepath.Join(binDir, "uv"), []byte(uvScript), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		curlScript := "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then out=\"$2\"; shift 2; else shift; fi\ndone\n[ -n \"$out\" ] && : > \"$out\"\nexit 0\n"
+		curlScript := "#!/bin/sh\nwhile [ \"$1\" != -o ]; do shift; done\ncat > \"$2\" <<'EOF'\n" + constraints + "\nEOF\n"
 		if err := os.WriteFile(filepath.Join(binDir, "curl"), []byte(curlScript), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		// Stub nvidia-smi so HAS_NVIDIA=1 on Linux x86_64 even on CPU-only test runners.
+		// Simulate an NVIDIA Linux host even on a developer's Mac.
+		if err := os.WriteFile(filepath.Join(binDir, "uname"), []byte("#!/bin/sh\ncase \"$1\" in -m) echo x86_64;; *) echo Linux;; esac\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(filepath.Join(binDir, "nvidia-smi"), []byte("#!/bin/sh\necho 'GPU 0: Fake NVIDIA'\nexit 0\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -434,6 +450,19 @@ func TestInstallShGradeOnlyNeverEscalatesToCuratorExtras(t *testing.T) {
 	}
 	if strings.Contains(logUp, "stet-cli[run") {
 		t.Fatalf("STET_GRADE_ONLY=1 STET_UPGRADE=1 requested curator extras! uv log:\n%s", logUp)
+	}
+	if strings.Contains(logFail+logUp, "--overrides") {
+		t.Fatal("grade-only install inherited the CUDA workaround")
+	}
+
+	// A CUDA upgrade needs the same setuptools pin at both resolution steps.
+	err, logCUDA := runStub(t, []string{"STET_UPGRADE=1"}, false)
+	if err != nil || strings.Count(logCUDA, "stet-cli[run,cuda]") != 2 || strings.Count(logCUDA, "--overrides ") != 2 {
+		t.Fatalf("CUDA upgrade: %v\n%s", err, logCUDA)
+	}
+	constraints = strings.ReplaceAll(constraints, "vllm==0.34.0 ", "vllm==0.35.0 ")
+	if err, log := runStub(t, nil, false); err != nil || strings.Contains(log, "--overrides") {
+		t.Fatalf("override leaked to a different vLLM release: %v\n%s", err, log)
 	}
 }
 

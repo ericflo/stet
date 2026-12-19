@@ -63,8 +63,10 @@ A curator is a directory with a `stet.toml` and any program. `stet init` makes o
   place; another name is another entry, and past three the oldest makes way.
 - Entering needs a GitHub account at least 30 days old, linked with `stet login --github`.
   Every entry costs volunteers GPU time, so one person is one entrant: the limits above
-  are counted per GitHub identity, and linking yours to a new key withdraws the old key's
-  entries.
+  are counted per GitHub identity. Linking yours to a new key withdraws the old key's
+  waiting and qualifying entries. Rounds already drawn still settle. Completed results
+  stay under the original handle. To keep using that handle on another machine, transfer
+  your existing key privately and check `stet whoami` before submitting.
 - **Curators are published.** From the moment yours is first drawn into an official round,
   its code is public under the MIT licence, and so is every edit script it writes once
   its round settles. `stet fork` copies any of them. Its name and yours are public as

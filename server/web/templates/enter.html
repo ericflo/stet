@@ -16,7 +16,7 @@
       <ol class="gsteps">
         <li>
           <h3>Install</h3>
-          <p>One command. It brings its own Python {{.Season.Environment.Python}}, PyTorch for your GPU, and every library a curator may use.</p>
+          <p>The installer uses <a href="https://docs.astral.sh/uv/getting-started/installation/">uv</a> to set up Python {{.Season.Environment.Python}}, PyTorch for your GPU, and the curator libraries. Install uv first if you need it.</p>
           {{template "install" .}}
         </li>
         <li>
@@ -26,10 +26,9 @@
         </li>
         <li>
           <h3>Score it on your own machine</h3>
-          <p>Once, fetch three hours of recent writing for practice exams to use. A few minutes, and no account.</p>
-          <div class="cmd"><pre><span class="p">$ </span><span data-copy-text>stet harvest</span></pre><button type="button" data-copy>copy</button></div>
-          <p>Then this runs your curator on a practice round, trains the model on what it kept, sits the exam and prints your <b>gain</b>. Under a minute on a 12 GB+ GPU at <code>nano</code> (about 20 minutes on an RTX 5090 at <code>standard</code>).</p>
+          <p>Run a practice round with the bundled exam. Stet trains the model on what your curator kept and prints your <b>gain</b> over the raw pages. No account required.</p>
           <div class="cmd"><pre><span class="p">$ </span><span data-copy-text>stet run</span></pre><button type="button" data-copy>copy</button></div>
+          <p>Run <code>stet harvest</code> if you want to add recent writing for the comprehension diagnostics. The scored reasoning questions stay the same.</p>
         </li>
         <li>
           <h3>Change it and run it again. And again.</h3>
@@ -43,7 +42,8 @@
         </li>
         <li>
           <h3>Submit</h3>
-          <p>{{if .Github}}Entering needs a GitHub account at least {{$d.GithubDays}} days old, so that one person is one entrant. {{end}}<code>--dry-run</code> lists every file that would be published.</p>
+          <p>{{if .Github}}Use a GitHub account at least {{$d.GithubDays}} days old. Follow the instructions from <code>stet login --github</code> to publish your public key in a gist and link it. {{end}}<code>--dry-run</code> lists every file that would be published.</p>
+          {{if .Github}}<p>Moving machines? Copy your existing <code>~/.config/stet/key.json</code> privately and check <code>stet whoami</code>. Linking GitHub to a new key withdraws entries still waiting or qualifying under the old key. Completed results stay under the old handle.</p>{{end}}
           <div class="cmd"><pre><span class="p">$ </span>stet login --handle yourname{{if .Github}}
 <span class="p">$ </span>stet login --github{{end}}
 <span class="p">$ </span>stet submit --dry-run
