@@ -340,6 +340,8 @@ def cmd_login(args):
         sys.stderr.write(
             "\nEntering the competition needs a GitHub account at least 30 days old, linked to this key.\n"
             "(Practice runs, forking and verifying do not.)\n"
+            "If you linked GitHub on another key, linking here withdraws that key's waiting and qualifying entries.\n"
+            "Completed results stay under the original handle. To keep using it, transfer your old key privately.\n"
             f"  1. On that account, create a public gist containing exactly this line:\n\n       stet-key:{key.public_hex}\n\n"
             "  2. Run: stet login --gist <the gist's URL>\n"
         )
