@@ -4,7 +4,7 @@ when:
 
 steps:
   - name: test-server
-    image: localhost:32000/epsilon-ci-go:main-20261209035005-39cdc39c0b45@sha256:3062329e018a79b50819b75524d63db2bf5d511095f1ce2b9d5846632549714b
+    image: localhost:32000/epsilon-ci-go:main-20261220193849-d7eab3cb15ad@sha256:38e53083eb24edb3b55985c44301087d87e0ab1c70c92214f146e0af04b22313
     commands:
       - export HOME=/tmp/stet-home GOCACHE=/tmp/stet-go-build GOMODCACHE=/tmp/stet-go-mod GOFLAGS=-buildvcs=false CGO_ENABLED=0
       - cd server
@@ -42,7 +42,7 @@ steps:
   # The harness without PyTorch: everything that decides what a round and a script are.
   # Training itself is exercised by the verifiers, on GPUs this cluster does not have.
   - name: test-harness
-    image: localhost:32000/epsilon-ci-uv313:main-20261209035005-39cdc39c0b45@sha256:96492834c49ca020c695daff295a1d2d9f2ee0d17b3197366153272d52cf0d96
+    image: localhost:32000/epsilon-ci-uv313:main-20261220193849-d7eab3cb15ad@sha256:037dd115232d08569ec3913eb7e3f864999b73f9da73f0714097e0b1e9bc783c
     commands:
       - export HOME=/tmp/stet-home UV_CACHE_DIR=/tmp/stet-uv UV_LINK_MODE=copy
       - uv venv /tmp/stet-venv
@@ -75,7 +75,7 @@ steps:
   # Torch-dependent harness tests on CPU: exercises training divergence retries, baseline cache
   # isolation (public/full and CUDA/ROCm), and PyTorch grading helpers before image publication.
   - name: test-harness-torch
-    image: localhost:32000/epsilon-ci-uv313:main-20261209035005-39cdc39c0b45@sha256:96492834c49ca020c695daff295a1d2d9f2ee0d17b3197366153272d52cf0d96
+    image: localhost:32000/epsilon-ci-uv313:main-20261220193849-d7eab3cb15ad@sha256:037dd115232d08569ec3913eb7e3f864999b73f9da73f0714097e0b1e9bc783c
     commands:
       - export HOME=/tmp/stet-home UV_CACHE_DIR=/tmp/stet-uv UV_LINK_MODE=copy
       - uv venv /tmp/stet-venv
@@ -106,7 +106,7 @@ steps:
               - ALL
 
   - name: publish-immutable-images
-    image: localhost:32000/epsilon-buildkit:main-20261208233508-9779f62cde7e@sha256:1ba39e46dd1cedfc859bcab064e3e849beb5f3d7cf316693a9aca18eb305db06
+    image: localhost:32000/epsilon-buildkit:main-20261220193849-d7eab3cb15ad@sha256:04a3e3fb5e47453dcea987e48d0b2e99f560a311063db8c3f14345a2d9292926
     depends_on:
       - test-server
       - test-harness
