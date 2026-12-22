@@ -115,11 +115,10 @@ nothing is waiting.
 [Running and grading](#running-and-grading) says who those volunteers are and how their
 work becomes a score.
 
-Who runs in a round: the ladder (see below), entries still qualifying, and every new entry
-waiting at its draw. A round turns nobody away, and nobody waits behind anybody else. What
-is limited is what one person may have waiting or qualifying at once: three entries, so at
-most three of one person's in a round. Rounds do not overlap, so a round with a great many
-entries takes longer, and the next is drawn when it has settled.
+Each round includes the [ladder](#the-ladder), entries still qualifying, and every new entry
+waiting at its draw. One person can have up to three entries waiting or qualifying at once,
+in addition to any that have finished qualifying and earned ladder places. A curator drawn
+for both reasons runs only once.
 
 Rounds never overlap. If one is still being graded when the next is due, the next is
 drawn at the first ten-minute mark that is at least six minutes after it settles. A round
@@ -389,19 +388,27 @@ where other entries did run, are taken to be the entry's doing, and it stops bei
 
 ## The ladder
 
-Eight curators run in every round: the record holder and the best curators, one per
-entrant, taken in order of **rating less 1.28 standard errors**: what a curator is very
-likely to be at least as good as. Three lucky rounds do not take a place from thirty steady
-ones. That is what lets any two of them be compared on the same data. The numbers in
-this section and the last are what a few machines can run and grade between draws; they
-go up as more people lend a GPU.
+The ladder has up to eight places for entrants' curators. Each draw fills them in this order.
 
-The record holder keeps its place whatever happens to it: replaced by its owner, or
-failing. The record can only be taken in rounds the holder runs, so a holder that stopped
-running would hold it for ever. Its place is its own, and its owner's best other curator
-may hold one too. That is how you beat your own record.
+1. **The record holder** runs every round, even if replaced or failing. A challenger
+   can only take the record on rounds it shares with the holder.
+2. **One curator per entrant** gets priority. Whoever holds the record can also enter
+   their best other curator. These places go in order of **rating less 1.28 standard errors**. This gives
+   a curator with many steady rounds an advantage over one with a few lucky rounds.
+3. **Spare places** go to other ranked curators that have finished qualifying and still
+   need rounds for a [record check](#the-record) against the current holder. A challenger
+   qualifies if its rating is ahead of the holder's or trails by at most two standard
+   errors of the difference. The comparison is directly with the holder, even when a
+   different curator leads the board. Challengers who need the fewest shared rounds to
+   reach their next check go first, then those with higher ratings. A person can have
+   several challengers here.
 
-The organisers' reference curators are the one exception to "one per entrant": their own
+For example, a challenger with four shared rounds gets priority over one with three.
+After its check at five, it needs five more to reach ten, so the other challenger gets
+the next turn. A challenger that falls too far behind or uses its last check against
+this holder leaves the rotation. Spare places alone never trigger a draw.
+
+The organisers' reference curators have separate places. They include the organisers' own
 three (`stet/identity`, `stet/english`, `stet/tidy`), four that rebuild published recipes
 (`stet/heuristic`, `stet/dclm`, `stet/fineweb-edu`, `stet/fineweb2`), `stet/mimic`, and
 `stet/reader` (a 0.6B `vLLM` multilingual quality rater). They are yardsticks:
@@ -440,8 +447,8 @@ finals decide.
 **Who.** Entries close when the finals are announced. When the season closes, the board is
 frozen as it stands.
 
-- The **eight finalists** are the eight best curators on the board by its cautious rating,
-  in the ladder's order, one per person: each person's best.
+- The **eight finalists** are the eight best curators on the board by rating less 1.28
+  standard errors, one per person. Extra ladder places have no bearing on this limit.
 - **One more is drawn by lot** from the curators ranked 9th to 16th in that same order that
   have run at least five rounds. It is run with the finalists and takes whatever place its
   gain earns. The lot is there to check the rounds: they only choose who is looked at

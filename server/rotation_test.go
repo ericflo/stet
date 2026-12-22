@@ -3,11 +3,12 @@ package main
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"sort"
 	"testing"
 )
 
-// --- the organisers' reference curators take turns ---------------------------------------------
+// --- the rotation of challengers and reference curators ---------------------------------------
 
 // ranIn is which editors a round entered, by id.
 func (w *world) ranIn(idx int) map[string]bool {
@@ -40,6 +41,134 @@ func (w *world) inTurn(ids []string) []string {
 		})
 	})
 	return out
+}
+
+// A person's best established curator can keep the ladder place while a higher-rated
+// newcomer gets enough rounds against the holder for a first check.
+func TestSpareLadderPlaceRotatesAtRecordChecks(t *testing.T) {
+	pub, priv := newKey()
+	cfg := testConfig(t, pub)
+	cfg.LadderSize, cfg.QualifyRounds, cfg.EntriesInPlay = 4, 3, 3
+	w := startWorld(t, cfg, newMemKV(), dirBlobs{filepath.Join(cfg.DataDir, "blobs")})
+	anchor, alice, bob := w.join("anchor-one", priv), w.join("alice", nil), w.join("bob", nil)
+	loss := func(name string, _ int) float64 {
+		switch name {
+		case "holder":
+			return 5.5
+		case "steady":
+			return 5.495
+		case "leader":
+			return 5.4949
+		case "second":
+			return 5.4951
+		}
+		return 5.9
+	}
+	holder := w.submit(alice, "holder", "print(1)")
+	other := w.submit(bob, "other", "print(2)")
+	w.rounds(anchor, 5, loss)
+	steady := w.submit(alice, "steady", "print(3)")
+	w.rounds(anchor, 5, loss)
+	leader := w.submit(alice, "leader", "print(4)")
+	second := w.submit(alice, "second", "print(5)")
+	w.rounds(anchor, 3, loss)
+
+	// Bob keeps his place despite the higher ratings of both of Alice's newcomers.
+	// The preview, the board and the draw must all agree on the fourth place.
+	check := func(extra string) int {
+		t.Helper()
+		b := w.app.board()
+		var got []string
+		for _, r := range b.Ladder {
+			got = append(got, r.Name)
+		}
+		if b.RecordID != holder || !slices.Equal(got, []string{"holder", "steady", "other", b.ByID[extra].Name}) || !b.ByID[extra].Ladder {
+			t.Fatalf("wrong ladder for %s: %v", b.ByID[extra].Name, got)
+		}
+		var next int
+		w.app.st.view(func(s *State) {
+			rd := s.roundWithStatus("scheduled")
+			next = rd.Idx
+			in, _ := w.app.expected(s, rd)
+			if len(in) != 4 || in[3].EditorID != extra || in[3].Why != "ladder" {
+				t.Fatalf("expected %s in the spare place, got %+v", b.ByID[extra].Name, in)
+			}
+		})
+		return next
+	}
+	for _, extra := range []string{leader, second} {
+		next := check(extra)
+		w.rounds(anchor, 2, loss)
+		for idx := next; idx < next+2; idx++ {
+			in := w.ranIn(idx)
+			if len(in) != 4 || !in[holder] || !in[steady] || !in[other] || !in[extra] {
+				t.Fatalf("round %d: %v", idx, in)
+			}
+		}
+		w.app.st.view(func(s *State) {
+			if l := s.Looks[lookKey(extra, holder, 5)]; l == nil || l.Shared != 5 {
+				t.Fatalf("missing five-round check: %+v", l)
+			}
+		})
+	}
+	check(leader) // both have five shared rounds, so the higher rating goes on toward ten
+}
+
+func TestSpareLadderPlacesUseOnlyOutstandingSharedRounds(t *testing.T) {
+	a := &App{cfg: Config{LadderSize: 4, RatedRounds: 3, QualifyRounds: 3},
+		season: &Season{Record: RecordRule{Looks: []int{4, 7}}}}
+	s := newState()
+	s.Records = []*Record{{EditorID: "holder"}}
+	base := 1.0
+	for i := 1; i <= 10; i++ {
+		s.Rounds[i] = &Round{Idx: i, Status: "settled", BaselineLoss: &base}
+	}
+	add := func(id string, gain float64, rounds ...int) {
+		s.addEditor(&Editor{ID: id, AccountID: 1, Status: "retired", Public: true})
+		for _, i := range rounds {
+			s.addEntry(&Entry{RoundIdx: i, EditorID: id, Status: "settled", Valid: true, Gain: gain})
+		}
+	}
+	add("holder", .1, 4, 5, 6, 7, 8, 9, 10)
+	add("steady", .2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+	add("near", .099, 1, 4, 5, 6) // three shared, one to go
+	add("far", .11, 1, 2, 4, 5)   // two shared, two to go
+	add("checked", .101, 4, 5, 6, 7, 8, 9)
+	add("done", .12, 4, 5, 6, 7, 8, 9, 10)
+	for _, id := range []string{"checked", "done"} {
+		s.Looks[lookKey(id, "holder", 4)] = &Look{Look: 4}
+	}
+	s.Looks[lookKey("done", "holder", 7)] = &Look{Look: 7}
+	add("behind", .01, 4, 5, 6)
+	add("withdrawn", .13, 4, 5, 6)
+	s.Editors["withdrawn"].Status = "withdrawn"
+	add("failing", .39, 4, 5, 6) // still rated ahead even with two failures
+	s.entry(5, "failing").Valid, s.entry(6, "failing").Valid = false, false
+	add("provisional", .14, 4, 5)
+	s.addEntry(&Entry{RoundIdx: 7, EditorID: "near", Status: "settled", Void: true})
+	s.Looks[lookKey("near", "old-holder", 4)] = &Look{Look: 4}
+
+	check := func(size int, want ...string) {
+		t.Helper()
+		a.cfg.LadderSize = size
+		var got []string
+		for _, r := range a.computeBoard(s).Ladder {
+			got = append(got, r.ID)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("ladder of size %d: got %v, want %v", size, got, want)
+		}
+	}
+	check(2, "holder", "steady")
+	check(4, "holder", "steady", "checked", "near")
+	check(8, "holder", "steady", "checked", "near", "far")
+	a.cfg.QualifyRounds = 5
+	check(8, "holder", "steady", "checked") // near and far are drawn for qualifying
+	a.cfg.QualifyRounds = 3
+	s.addEntry(&Entry{RoundIdx: 8, EditorID: "near", Status: "settled", Valid: true, Gain: .099})
+	check(8, "holder", "steady", "checked", "far") // near's check is already due
+	s.Records = nil
+	check(8, "steady")
 }
 
 // Season 1 ran all seven reference curators in every round, and half of all its training was

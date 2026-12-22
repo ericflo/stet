@@ -852,20 +852,12 @@ func topOf(groups ...[]*BoardRow) float64 {
 	return top
 }
 
-// lookPip is one of a challenger's chances at the record: a count of rounds shared with
-// the holder at which it is tested.
-type lookPip struct {
-	At    int
-	State string // done | next | later
-}
-
 // challengerRow is one curator set against the record holder, on the rounds both ran.
 type challengerRow struct {
 	*BoardRow
 	Shared int
 	Mean   float64
 	SE     *float64
-	Looks  []lookPip
 	Next   int // the count of shared rounds it is next tested at; 0 when it has had every look
 	ToGo   int
 	Clear  bool // ahead by more than the margin so far
@@ -916,16 +908,8 @@ func (a *App) recordRace(st *State, b *Board, limit int) recordRace {
 			se := stddev(d) / math.Sqrt(float64(len(d)))
 			row.SE = &se
 		}
-		for _, l := range rule.Looks {
-			p := lookPip{At: l, State: "later"}
-			switch {
-			case st.Looks[lookKey(c.ID, holder, l)] != nil:
-				p.State = "done"
-			case row.Next == 0:
-				p.State, row.Next, row.ToGo = "next", l, max(0, l-len(d))
-			}
-			row.Looks = append(row.Looks, p)
-		}
+		row.Next = rule.nextLook(st, c.ID, holder)
+		row.ToGo = max(0, row.Next-row.Shared)
 		race.Rows = append(race.Rows, row)
 	}
 	sort.SliceStable(race.Rows, func(i, j int) bool {

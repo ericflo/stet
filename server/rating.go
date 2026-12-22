@@ -16,9 +16,9 @@ package main
 // That adjusted mean is the rating, and nothing else is in it: what an editor's rating says is
 // what its own rounds said. A few rounds say little, and three lucky ones would otherwise take
 // a place from thirty steady ones. So every rating has a standard error, wider the fewer rounds
-// it rests on (fitRatings); the ladder is filled by what each editor has shown it is at least
-// worth, its rating less 1.28 standard errors; and ratings too close to tell apart are marked
-// as tied.
+// it rests on (fitRatings). Each entrant's first choice for the ladder goes by what an editor
+// has shown it is at least worth, its rating less 1.28 standard errors. Spare places let close
+// challengers meet the record holder. Ratings too close to tell apart are marked as tied.
 //
 // The rating was once drawn towards the mean of every editor on the board as well, by as much
 // as one round's worth. That mean is set by whoever happens to be on the board, the organisers'
@@ -288,7 +288,7 @@ type BoardRow struct {
 	Adjusted    *float64  `json:"adjusted"`  // the same number, under the name it had when the rating was something more
 	MeanGain    *float64  `json:"mean_gain"` // the plain mean of what its rounds count as
 	SE          *float64  `json:"se"`        // the rating's standard error
-	Lower       *float64  `json:"lower"`     // the rating less lowerZ standard errors: what the ladder is filled by
+	Lower       *float64  `json:"lower"`     // the rating less lowerZ standard errors: how each entrant's best is chosen
 	Multiplier  *float64  `json:"multiplier"`
 	Capped      bool      `json:"capped,omitempty"` // the multiplier is "more than" this: the gain runs off the measured curve
 	Invalid     int       `json:"invalid,omitempty"`
@@ -306,7 +306,7 @@ type BoardRow struct {
 type Board struct {
 	Rated       []*BoardRow          // ranked
 	Provisional []*BoardRow          // fewer than RatedRounds settled rounds
-	Ladder      []*BoardRow          // top editors, one per account: run in every round, but for the references that take turns (resting); see computeBoard
+	Ladder      []*BoardRow          // the holder, each entrant's best, references and challengers for the next draw
 	ByID        map[string]*BoardRow // every editor that has settled at least one round
 	Entries     []entryRow
 	Difficulty  map[int]float64
@@ -435,6 +435,13 @@ func (a *App) observedRoundNoise(s *State, entries []entryRow) float64 {
 // own rounds, when the spread of a round's gain is worked out.
 const priorRounds = 8
 
+// competitiveWith reports whether r is ahead of the other editor or at most two
+// standard errors of the difference behind it.
+func (r *BoardRow) competitiveWith(other *BoardRow) bool {
+	x, y := *r.SE, *other.SE
+	return *other.Rating-*r.Rating <= 2*math.Sqrt(x*x+y*y)
+}
+
 func (a *App) computeBoard(s *State) *Board {
 	entries := settledEntries(s)
 	ratings, diff := fitRatings(entries, a.observedRoundNoise(s, entries), priorRounds)
@@ -496,14 +503,14 @@ func (a *App) computeBoard(s *State) *Board {
 	var first *BoardRow // of the run the row above is in
 	for i, r := range b.Rated {
 		r.Rank = i + 1
-		if first != nil && *first.Rating-*r.Rating <= 2*math.Sqrt(*first.SE**first.SE+*r.SE**r.SE) {
+		if first != nil && r.competitiveWith(first) {
 			first.TiedAt = first.Rank
 			r.Tied, r.TiedAt = true, first.Rank
 			continue
 		}
 		first = r
 	}
-	// The ladder: the record holder, then the best editor of each person. The organisers'
+	// First give the record holder and each person's best editor priority. The organisers'
 	// reference editors are fixed points for everyone and all stay on: the ladder's size is
 	// how many places everyone else's editors take, the holder's among them, and no entrant's
 	// editor takes a reference's.
@@ -528,13 +535,21 @@ func (a *App) computeBoard(s *State) *Board {
 	}
 	byLower := append([]*BoardRow(nil), b.Rated...) // rows level on it stay in the board's order
 	sort.SliceStable(byLower, func(i, j int) bool { return *byLower[i].Lower > *byLower[j].Lower })
+	var challengers []*BoardRow
 	for _, r := range byLower {
 		if r.Ladder || r.Status == "withdrawn" || failing(s, r.ID) {
 			continue
 		}
 		if !r.Organisers {
+			if taken >= a.cfg.LadderSize {
+				continue
+			}
 			who := person(s.Editors[r.ID])
-			if taken >= a.cfg.LadderSize || seen[who] {
+			if seen[who] {
+				// Anyone still qualifying will be drawn anyway.
+				if r.Rounds >= a.cfg.QualifyRounds {
+					challengers = append(challengers, r)
+				}
 				continue
 			}
 			seen[who] = true
@@ -543,7 +558,54 @@ func (a *App) computeBoard(s *State) *Board {
 		r.Ladder = true
 		b.Ladder = append(b.Ladder, r)
 	}
+	a.fillSparePlaces(s, b, challengers, a.cfg.LadderSize-taken)
 	return b
+}
+
+// fillSparePlaces lets another editor of the same person get a check against the
+// holder. Otherwise three qualifying rounds can be all it ever plays, even when it
+// leads the board and nobody needs the remaining places.
+func (a *App) fillSparePlaces(s *State, b *Board, challengers []*BoardRow, places int) {
+	holder := b.ByID[b.RecordID]
+	if places <= 0 || holder == nil || len(challengers) == 0 {
+		return
+	}
+	// Use the same settled rounds as checkRecord, including failures and excluding
+	// voids. The two editors may have shared rounds before the holder took the record.
+	held := gainsByRound(b.Entries, holder.ID)
+	shared := make(map[string]int)
+	for _, e := range b.Entries {
+		if _, ok := held[e.RoundIdx]; ok {
+			shared[e.EditorID]++
+		}
+	}
+	type candidate struct {
+		row  *BoardRow
+		toGo int
+	}
+	var pending []candidate
+	for _, r := range challengers {
+		if !r.competitiveWith(holder) {
+			continue
+		}
+		next := a.season.Record.nextLook(s, r.ID, holder.ID)
+		if next <= shared[r.ID] {
+			continue // no checks left, or one already due after a change of holder
+		}
+		pending = append(pending, candidate{r, next - shared[r.ID]})
+	}
+	// Finish the nearest checks first. After a check the next one is further away,
+	// so others get their turn. Equal distances go in the board's rating order.
+	sort.Slice(pending, func(i, j int) bool {
+		if pending[i].toGo != pending[j].toGo {
+			return pending[i].toGo < pending[j].toGo
+		}
+		return pending[i].row.Rank < pending[j].row.Rank
+	})
+	for _, c := range pending[:min(places, len(pending))] {
+		c.row.Ladder = true
+		b.Ladder = append(b.Ladder, c.row)
+	}
 }
 
 // boardCache holds the board for the state it was computed from.
@@ -566,6 +628,16 @@ func (a *App) board() *Board {
 }
 
 // --- records --------------------------------------------------------------------------------
+
+// nextLook is the first unused check against this holder, or zero after the last.
+func (rule RecordRule) nextLook(s *State, challenger, holder string) int {
+	for _, n := range rule.Looks {
+		if s.Looks[lookKey(challenger, holder, n)] == nil {
+			return n
+		}
+	}
+	return 0
+}
 
 func gainsByRound(entries []entryRow, editorID string) map[int]float64 {
 	out := map[int]float64{}

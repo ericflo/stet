@@ -198,10 +198,11 @@ yardstick need not run every round: `fineweb2` and `reader` do, and tie the roun
 and each of the others runs in one round in eight.
 
 **A rating says how sure it is.** A few rounds can be luck. So a rating, which is a
-curator's own mean gain and nothing else, carries a standard error that is wide while its
-rounds are few; the ladder is filled in order of rating less 1.28 standard errors; and
-neighbours too close to tell apart share a place on the board. Three lucky rounds do not
-take a place from many steady ones. And failing is never
+curator's own mean gain adjusted for round difficulty, carries a standard error that is wide
+while its rounds are few. Curators too close to tell apart share a place on the board.
+After the record holder, the [ladder](RULES.md#the-ladder) gives priority to one curator
+per person by rating less 1.28 standard errors. Spare places let close challengers reach
+their next record check without displacing another person's best curator. Failing is never
 better than finishing: a failed entry counts as the lowest gain any valid entry got in its
 round, or zero if that is lower.
 

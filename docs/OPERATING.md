@@ -681,7 +681,7 @@ Set in `apps/stet/deployment.yaml`. The ones that are rules:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `STET_LADDER_SIZE` | 8 | Curators that run in every round |
+| `STET_LADDER_SIZE` | 8 | Maximum entrant ladder places per draw, including the record holder and any challengers in spare places. References have separate places |
 | `STET_ROUND_INTERVAL` | 0 | `0` draws rounds on demand whenever an entry is waiting (no idle clock rounds). After an empty round where nothing ran, automatic retries back off for 3 hours (`backoff_until` in `/api/v1/season`, `/api/v1/admin/work`, and submit replies); `stet draw` overrides the backoff. Set a multiple of the draw grid (e.g. `3h`) for fixed-clock rounds |
 | `STET_ROUND_MIN_GAP` | 0 | Minimum gap between consecutive on-demand draws (`0` chains back-to-back as soon as the previous round settles) |
 | `STET_LEASE` | `5h` | Maximum time an established verifier may hold an edit or grade job before it is given up on (fits two baseline passes plus margin on a 12 GB+ GPU) |
@@ -700,7 +700,7 @@ Set in `apps/stet/deployment.yaml`. The ones that are rules:
 | `STET_DB_NAME` | `stet-<season>` | The database the server keeps its records in: one a season, made when the server first starts on it |
 | `STET_SCALE` | the season's | The scale rounds are run at: `standard` |
 
-A round draws the ladder (up to 8 entrants, plus 2 every-round references and 1 rotating
+A round draws the [ladder](RULES.md#the-ladder) (up to 8 entrants' curators, plus 2 every-round references and 1 rotating
 reference) together with **every** waiting or qualifying entry, with no cap per round (each
 person is capped at 3 entries in play at once). Each entry is run twice, up to twenty minutes
 a run. Each script is trained once (`ERNIE-4.5-0.3B-Base-PT`, bottom half frozen, top half

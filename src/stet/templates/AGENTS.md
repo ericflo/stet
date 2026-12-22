@@ -519,10 +519,10 @@ An entry runs in 3 official rounds and is ranked when it has them. Rounds are dr
 demand** whenever an entry is waiting (or still qualifying) and the previous round has
 settled — there are no idle clock rounds between submissions. A round's exam is made at its
 draw, and the round takes as long as its runs and grades do. A curator's rating is its mean
-gain, adjusted for how hard its rounds were; its ± is wide while its rounds are few. The
-eight best curators, one per person, stay on the *ladder* and keep
-running in every round: the best by rating less 1.28 standard errors, so a few lucky
-rounds do not take a place from many steady ones. You may
+gain, adjusted for how hard its rounds were. Its ± is wide while its rounds are few.
+The eight *ladder* places go first to the record holder, then to each person's best
+remaining curator by rating less 1.28 standard errors. Spare places let other close
+challengers play the holder, starting with those nearest their next record check. You may
 have 3 entries in play at once, and submit as often as you like. Submitting an entry again under
 the same name replaces the version that is still waiting or qualifying, and the new one
 starts its 3 rounds from nothing; another name is another entry; a round already drawn

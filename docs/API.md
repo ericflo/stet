@@ -98,9 +98,9 @@ A leaderboard row:
 | `adjusted` | The same number as `rating`, under the name it had while a rating was also drawn towards the mean of the board |
 | `mean_gain` | The plain mean of the same numbers |
 | `se` | The rating's standard error, `sqrt(s2/n)` after `n` rounds. `s2` is the variance of one round's gain about a curator's own mean, pooled over the curators with two rounds or more, together with the square of the season's `noise.<scale>.round_sd`, which counts as eight rounds' worth, so that a season's first rounds do not set it alone |
-| `lower` | `rating − 1.28·se`. The ladder is filled in order of this, not of `rating` |
+| `lower` | `rating − 1.28·se`. This determines the order for the first ladder place per entrant after the record holder |
 | `multiplier`, `capped` | Null until the multiplier's curve has been measured on this exam |
-| `record`, `ladder`, `provisional` | Flags |
+| `record`, `ladder`, `provisional` | Current record holder, on the [ladder](RULES.md#the-ladder) at the latest standings (including challengers in spare places), and still unranked, respectively |
 
 `GET /api/v1/editors/{ref}` gives a curator the same fields.
 
