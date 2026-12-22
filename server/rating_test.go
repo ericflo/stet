@@ -283,6 +283,20 @@ func TestThreeLuckyRoundsDoNotTakeALadderPlaceFromManySteadyOnes(t *testing.T) {
 		t.Fatalf("the curator's own JSON: %v", e)
 	}
 	_, page := w.page("/leaderboard")
+	for _, r := range b.Rated {
+		for _, want := range []string{
+			fmt.Sprintf(`<span class="rank">%d</span>`, r.Rank),
+			fmt.Sprintf("%s<small>±%.5f</small>", signed(*r.Rating, 5), *r.SE),
+		} {
+			if !strings.Contains(page, want) {
+				t.Fatalf("rating order is missing %q", want)
+			}
+		}
+	}
+	if strings.Contains(page, `<span class="rank">=`) || !strings.Contains(page, `href="/leaderboard?view=places"`) {
+		t.Fatal("rating order should link to shared places and show distinct positions")
+	}
+	_, page = w.page("/leaderboard?view=places")
 	if n := strings.Count(page, `<span class="rank">=1</span>`); n != 2 {
 		t.Fatalf("the leaderboard marks %d curators as level at the top, not 2", n)
 	}
@@ -295,8 +309,8 @@ func TestThreeLuckyRoundsDoNotTakeALadderPlaceFromManySteadyOnes(t *testing.T) {
 	if !strings.Contains(page, "means too close to call") {
 		t.Fatal("the leaderboard does not say what = means")
 	}
-	if _, page := w.page("/editors/" + ids["lucky"][:12]); !strings.Contains(page, "<b>=1</b>") {
-		t.Fatal("the curator's page does not show its place as level")
+	if _, page := w.page("/editors/" + ids["lucky"][:12]); !strings.Contains(page, "<b>2</b>") || !strings.Contains(page, "tied for 1st") {
+		t.Fatal("the curator's page should distinguish rating order from shared place")
 	}
 	if _, page := w.page("/editors/" + ids["steady"][:12]); !strings.Contains(page, "<b>3</b>") {
 		t.Fatal("the page of the curator in third place does not show it there")

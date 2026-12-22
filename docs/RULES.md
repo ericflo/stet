@@ -381,8 +381,10 @@ where other entries did run, are taken to be the entry's doing, and it stops bei
   standard error, which is wide while your rounds are few and narrows with each one. Every
   entry runs 3 rounds and is ranked when it has them. A curator you replace keeps its page
   and its results but leaves the ranking.
-- **Ties are shown as ties.** A curator whose rating is within two standard errors of the
-  first curator at a place shares that place on the board.
+- **Rating order and shared places.** The leaderboard numbers curators in rating order
+  and shows each rating's standard error alongside it. In [Shared places](https://www.stetrun.com/leaderboard?view=places),
+  a curator shares a place when the gap to the first curator there is within two standard
+  errors of the difference. Both views use the same ratings.
 - **Multiplier** = how many times more unedited data the student would have needed to do
   as well. None is shown until that curve has been measured on this exam.
 

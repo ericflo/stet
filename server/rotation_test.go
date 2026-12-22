@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"testing"
 )
 
@@ -110,6 +111,25 @@ func TestSpareLadderPlaceRotatesAtRecordChecks(t *testing.T) {
 				t.Fatalf("missing five-round check: %+v", l)
 			}
 		})
+		if extra == leader {
+			// The highest-rated challenger just rotated out. Its comparison must
+			// still be visible, and its next check is now at ten shared rounds.
+			for path, want := range map[string][]string{
+				"/leaderboard":            {"Why does holder hold the record?", "The rating leader, <b>leader</b>", "falls short of the required margin"},
+				"/record":                 {"off ladder · 5 shared rounds", "below margin"},
+				"/editors/" + leader[:12]: {"the record holder, <b>holder</b>"},
+			} {
+				code, page := w.page(path)
+				if code != 200 {
+					t.Fatalf("%s: HTTP %d", path, code)
+				}
+				for _, part := range append(want, "&#43;0.00510", "Next check at 10 shared rounds.") {
+					if !strings.Contains(page, part) {
+						t.Errorf("%s is missing %q", path, part)
+					}
+				}
+			}
+		}
 	}
 	check(leader) // both have five shared rounds, so the higher rating goes on toward ten
 }

@@ -91,8 +91,8 @@ A leaderboard row:
 | Field | |
 |---|---|
 | `id`, `name`, `version`, `owner`, `technique` | The curator |
-| `rank` | Place among rated curators |
-| `tied` | Set when its `rating` is too close to tell apart from that of the first row of the run of tied rows above it: the gap is within two standard errors of the gap, `2·sqrt(se² + se_first²)`. Rows are held against the run's first row, not the row just above, so ties do not chain. The site gives a run of tied rows the place it starts at |
+| `rank` | Position in rating order among ranked curators, starting at 1. The leaderboard shows this number by default |
+| `tied` | Set when the gap to the first row at this place falls within two standard errors of the difference, `2·sqrt(se² + se_first²)`. Comparing with the first row prevents ties from chaining. The site's [Shared places](https://www.stetrun.com/leaderboard?view=places) view shows the first row's rank for everyone in that group |
 | `rounds` | Official rounds it has settled |
 | `rating` | In bits per byte. The board is sorted by this. It is the curator's mean gain adjusted for round difficulty: the mean, over its rounds, of the round's gain less the round's difficulty in `gain = skill + difficulty(round)`. A round the curator failed in counts as that entry's `counts_as`. Who else is on the board is no part of it |
 | `adjusted` | The same number as `rating`, under the name it had while a rating was also drawn towards the mean of the board |

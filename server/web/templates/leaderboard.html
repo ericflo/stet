@@ -3,24 +3,30 @@
 <div class="page-head">
   <div class="wrap">
     <h1>Leaderboard</h1>
-    <p class="sub">Curators are sorted by <a class="term" href="/glossary#rating">rating</a>, their average gain adjusted for round difficulty. <b>=</b> means a shared place. The <a class="term" href="/record">record</a> is won in a separate head-to-head test.</p>
+    <p class="sub">{{if $d.ShowPlaces}}Curators too close to call share a place (<b>=</b>).{{else}}A curator's <a class="term" href="/glossary#rating">rating</a> is its average gain adjusted for round difficulty. Small gaps can be due to chance.{{end}} The <a class="term" href="/glossary#se">±</a> shows one standard error.</p>
   </div>
 </div>
 <div class="wrap">
   <div id="standings" data-live>
     {{if $d.Rows}}
-    {{template "standings" (dict "Rows" $d.Rows "Top" $d.Top "Need" $d.Need)}}
+    <nav class="pick" aria-label="Leaderboard view">
+      <a class="pill{{if not $d.ShowPlaces}} on{{end}}" href="/leaderboard"{{if not $d.ShowPlaces}} aria-current="page"{{end}}>Rating order</a>
+      <a class="pill{{if $d.ShowPlaces}} on{{end}}" href="/leaderboard?view=places"{{if $d.ShowPlaces}} aria-current="page"{{end}}>Shared places</a>
+    </nav>
+    <details class="more record-line" id="record">
+      <summary>{{with $d.Holder}}Why does {{.Name}} hold the record?{{else}}How does a curator take the record?{{end}}</summary>
+      <div class="in">
+        <p>{{with $d.Holder}}<a href="/editors/{{short .ID}}"><b>{{.Name}}</b></a> has held the record{{with $d.Since}} since round {{.RoundIdx}}{{end}}.{{else}}Nobody holds the record yet.{{end}}
+        A challenger must beat {{if $d.Holder}}the holder{{else}}the unedited pages{{end}} by more than <b>{{f3 $d.Margin}}</b> bits per byte on average. A statistical test checks that margin at {{range $i, $n := $d.Rule.Looks}}{{if $i}}, {{end}}{{$n}}{{end}} shared rounds.</p>
+        {{with $d.Leader}}<p>The rating leader, <b>{{.Name}}</b>, {{if .Shared}}averages <span class="num">{{gain5 .Mean}}</span> bits per byte against {{with $d.Holder}}{{.Name}}{{else}}the unedited pages{{end}} over {{.Shared}} shared {{plural .Shared "round" "rounds"}}.{{if not .Clear}} That falls short of the required margin.{{end}}{{else}}has yet to play a round against the holder.{{end}} {{template "nextcheck" .}}</p>{{end}}
+        <a class="go" href="/record">The race for the record →</a>
+      </div>
+    </details>
+    {{template "standings" (dict "Rows" $d.Rows "Top" $d.Top "Need" $d.Need "ShowPlaces" $d.ShowPlaces)}}
     <p class="after">Tap a curator to see every round it played, and its code.</p>
     {{else}}
     <div class="empty"><span class="hand">nobody yet</span>A curator appears here after its first round.</div>
     {{end}}
-  </div>
-
-  <div class="block record-line" id="record" data-live>
-    <h2>The record</h2>
-    <p>{{with $d.Holder}}Held by <a href="/editors/{{short .ID}}"><b>{{.Name}}</b></a>{{with $d.Since}} since round {{.RoundIdx}}{{end}}.{{else}}Nobody holds it yet.{{end}}
-    It is harder to take than first place: a challenger has to beat {{with $d.Holder}}the holder{{else}}the unedited pages{{end}} on the same rounds, checked at set points.{{with $d.Lead}}{{if gt .Mean 0.0}} <b>{{.Name}}</b> is ahead{{if .Next}}, {{if .ToGo}}next checked in {{.ToGo}} {{plural .ToGo "round" "rounds"}}{{else}}checked when this round settles{{end}}{{end}}.{{end}}{{end}}</p>
-    <a class="go" href="/record">The race for the record →</a>
   </div>
 </div>
 </main>

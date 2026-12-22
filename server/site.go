@@ -437,6 +437,7 @@ func (s *Site) funcs() template.FuncMap {
 		"f2":       func(v float64) string { return strconv.FormatFloat(v, 'f', 2, 64) },
 		"f3":       func(v float64) string { return strconv.FormatFloat(v, 'f', 3, 64) },
 		"gain":     func(v float64) string { return signed(v, 3) },
+		"gain5":    func(v float64) string { return signed(v, 5) },
 		"ptr":      deref,
 		"has":      func(p *float64) bool { return p != nil },
 		"hasPillar": func(m map[string]float64, k string) bool {
@@ -863,8 +864,8 @@ type challengerRow struct {
 	Clear  bool // ahead by more than the margin so far
 }
 
-// recordRace is the state of the record: who holds it, and where each curator still being
-// run stands against the holder, head to head.
+// recordRace compares challengers to the holder, including those between turns
+// on the ladder. A change in the next draw doesn't erase past comparisons.
 type recordRace struct {
 	Holder *BoardRow // nil while nobody holds it: the unedited pages stand in
 	Rows   []challengerRow
@@ -883,8 +884,8 @@ func (a *App) recordRace(st *State, b *Board, limit int) recordRace {
 		of[e.EditorID] = append(of[e.EditorID], e)
 	}
 	for _, c := range append(append([]*BoardRow(nil), b.Rated...), b.Provisional...) {
-		if c.ID == holder || !(c.Ladder || c.Provisional) {
-			continue // only a curator still being run can come to share more rounds
+		if c.ID == holder {
+			continue
 		}
 		var d, excess []float64
 		for _, e := range of[c.ID] {
@@ -1148,30 +1149,39 @@ func (s *Site) leaderboard(w http.ResponseWriter, r *http.Request) {
 	a := s.app
 	b := a.board()
 	d := map[string]any{"Rows": standing(b.Rated, b.Provisional), "Top": topOf(b.Rated, b.Provisional), "Need": a.cfg.RatedRounds,
-		"Holder": b.ByID[b.RecordID], "Rule": a.season.Record, "Margin": a.season.Record.Margin[a.cfg.Scale]}
+		"ShowPlaces": r.URL.Query().Get("view") == "places",
+		"Holder":     b.ByID[b.RecordID], "Rule": a.season.Record, "Margin": a.season.Record.Margin[a.cfg.Scale]}
 	a.st.view(func(st *State) {
 		if recs := a.records(st); len(recs) > 0 {
 			d["Since"] = &recs[len(recs)-1]
 		}
-		// The curator nearest to taking the record, said in a sentence; the whole race has
-		// its own page.
-		if race := a.recordRace(st, b, 1); len(race.Rows) > 0 && race.Rows[0].Shared > 0 {
-			d["Lead"] = &race.Rows[0]
+		// Compare the rating leader with the holder, even when another
+		// challenger has a larger lead on shared rounds.
+		if len(b.Rated) > 0 && b.Rated[0].ID != b.RecordID {
+			for _, c := range a.recordRace(st, b, 0).Rows {
+				if c.Rank == 1 {
+					d["Leader"] = c
+					break
+				}
+			}
 		}
 	})
 	s.render(w, 200, "leaderboard", s.page(r, "Leaderboard", "leaderboard", d))
 }
 
-// record is the race for the record: who holds it, how it is taken, and where every
-// curator still being run stands against the holder.
+// record shows who holds the record and how the challengers compare head to head.
 func (s *Site) record(w http.ResponseWriter, r *http.Request) {
 	a := s.app
 	b := a.board()
 	var recs []RecordRow
 	var race recordRace
+	limit := 20
+	if r.URL.Query().Get("all") == "1" {
+		limit = 0
+	}
 	a.st.view(func(st *State) {
 		recs = a.records(st)
-		race = a.recordRace(st, b, 20)
+		race = a.recordRace(st, b, limit)
 	})
 	chart := recordChart(recs)
 	sort.Slice(recs, func(i, j int) bool { return recs[i].N > recs[j].N })
@@ -1236,7 +1246,7 @@ func (s *Site) editor(w http.ResponseWriter, r *http.Request) {
 		d["Results"] = results
 		d["Played"], d["PlayedTop"] = a.played(st, results)
 		// Where it stands against the record: its own line of the race, or, if it holds the
-		// record, the curator nearest to taking it.
+		// record, the challenger with the highest mean on shared rounds.
 		race := a.recordRace(st, b, 0)
 		for i, c := range race.Rows {
 			if c.ID == e.ID {

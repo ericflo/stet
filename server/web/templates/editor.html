@@ -20,12 +20,12 @@
 
   {{with $row}}
   <dl class="headline">
-    <div><dt>Rank</dt><dd>{{if .Rank}}<b>{{if .TiedAt}}={{.TiedAt}}{{else}}{{.Rank}}{{end}}</b><small>of {{$d.Ranked}} on the leaderboard{{if .TiedAt}}, a place it shares: too close to call{{end}}</small>{{else if .Provisional}}<b class="word">not yet</b><small>{{.Rounds}} of the {{$d.RatedRounds}} rounds it needs to be ranked</small>{{else}}<b class="word">—</b><small>replaced by a newer version</small>{{end}}</dd></div>
-    <div><dt>Rating</dt><dd><b{{if neg (ptr .Rating)}} class="neg"{{end}}>{{gain (ptr .Rating)}}</b><small>its average gain adjusted for round difficulty{{if has .SE}} (±{{f3 (ptr .SE)}}){{end}}</small></dd></div>
+    <div><dt>Rating order</dt><dd>{{if .Rank}}<b>{{.Rank}}</b><small>of {{$d.Ranked}} on the leaderboard{{if .TiedAt}}, <a class="term" href="/leaderboard?view=places">tied for {{ordinal .TiedAt}}</a>{{end}}</small>{{else if .Provisional}}<b class="word">not yet</b><small>{{.Rounds}} of the {{$d.RatedRounds}} rounds it needs to be ranked</small>{{else}}<b class="word">—</b><small>replaced by a newer version</small>{{end}}</dd></div>
+    <div><dt>Rating</dt><dd><b{{if neg (ptr .Rating)}} class="neg"{{end}}>{{gain5 (ptr .Rating)}}</b><small>its average gain adjusted for round difficulty{{if has .SE}} (±{{printf "%.5f" (ptr .SE)}}){{end}}</small></dd></div>
     {{if .Multiplier}}<div><dt>Worth</dt><dd><b>{{mult .Multiplier .Capped}}</b><small>its pages taught the model as much as {{mult .Multiplier .Capped}} as many raw pages</small></dd></div>{{end}}
   </dl>
-  {{if $d.Holds}}<p class="vs-line"><b>It holds the record.</b>{{with $d.Rival}} Nearest to taking it: <b>{{.Name}}</b>, {{if gt .Mean 0.0}}ahead by <span class="num">{{gain .Mean}}</span>{{else}}behind by <span class="num">{{gain .Mean}}</span>{{end}} a round over {{.Shared}} shared {{plural .Shared "round" "rounds"}}.{{end}} <a class="go" href="/record">the race →</a></p>
-  {{else}}{{with $d.Mine}}{{if .Shared}}<p class="vs-line">Against the record{{with $d.Race.Holder}} holder, <b>{{.Name}}</b>{{end}}: {{if gt .Mean 0.0}}ahead by <span class="num">{{gain .Mean}}</span>{{else}}behind by <span class="num">{{gain .Mean}}</span>{{end}} a round over {{.Shared}} shared {{plural .Shared "round" "rounds"}}.{{if .Next}} {{if .ToGo}}Tested at {{.Next}}, {{.ToGo}} to go.{{else}}Tested when this round settles.{{end}}{{end}} <a class="go" href="/record">the race →</a></p>{{end}}{{end}}{{end}}
+  {{if $d.Holds}}<p class="vs-line"><b>It holds the record.</b>{{with $d.Rival}} <b>{{.Name}}</b> has the best head-to-head average at <span class="num">{{gain5 .Mean}}</span> bits per byte over {{.Shared}} shared {{plural .Shared "round" "rounds"}}.{{end}} <a class="go" href="/record">the race →</a></p>
+  {{else}}{{with $d.Mine}}{{if .Shared}}<p class="vs-line">It averages <span class="num">{{gain5 .Mean}}</span> bits per byte against {{with $d.Race.Holder}}the record holder, <b>{{.Name}}</b>,{{else}}the unedited pages{{end}} over {{.Shared}} shared {{plural .Shared "round" "rounds"}}. The record requires more than {{f3 $d.Race.Margin}} and a statistical test. {{template "nextcheck" .}} <a class="go" href="/record">the race →</a></p>{{end}}{{end}}{{end}}
   {{end}}
 
   <div class="block">
