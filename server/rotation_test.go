@@ -115,8 +115,8 @@ func TestSpareLadderPlaceRotatesAtRecordChecks(t *testing.T) {
 			// The highest-rated challenger just rotated out. Its comparison must
 			// still be visible, and its next check is now at ten shared rounds.
 			for path, want := range map[string][]string{
-				"/leaderboard":            {"Why does holder hold the record?", "The rating leader, <b>leader</b>", "falls short of the required margin"},
-				"/record":                 {"off ladder · 5 shared rounds", "below margin"},
+				"/leaderboard":            {"Why does holder hold the record?", "The rating leader, <b>leader</b>", "does not exceed the required margin"},
+				"/record":                 {"off ladder · 5 shared rounds", "within margin"},
 				"/editors/" + leader[:12]: {"the record holder, <b>holder</b>"},
 			} {
 				code, page := w.page(path)

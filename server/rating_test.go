@@ -460,6 +460,59 @@ func TestACuratorThatNeverFinishedIsListedLastWithNoNumber(t *testing.T) {
 	}
 }
 
+func TestStandardRecordMarginAppliesAtTheNextUnusedCheck(t *testing.T) {
+	a := &App{cfg: testConfig(t), season: loadSeason()}
+	a.cfg.Scale = "standard"
+	if m := a.season.Record.Margin["standard"]; m != 0.001 {
+		t.Fatalf("standard record margin = %v", m)
+	}
+	s := newState()
+	tx := &Tx{s: s, writes: map[string]any{}}
+	for _, id := range []string{"holder", "challenger", "boundary"} {
+		s.addEditor(&Editor{ID: id, Public: true})
+	}
+	tx.addRecord(&Record{N: 1, EditorID: "holder"})
+	// The first five rounds were checked against the previous margin of 0.005.
+	old := &Look{Challenger: "challenger", Holder: "holder", Look: 5, Shared: 5, Advantage: 0.002, P: 1}
+	tx.saveLook(old)
+	base := 1.0
+	for i := 1; i <= 10; i++ {
+		s.Rounds[i] = &Round{Idx: i, Scale: "standard", Status: "settled", BaselineLoss: &base}
+		add := func(id string, gain float64) {
+			s.addEntry(&Entry{RoundIdx: i, EditorID: id, Status: "settled", Valid: true, Gain: gain})
+		}
+		add("holder", 0.079)
+		if i <= 5 {
+			add("challenger", 0.081)
+		} else {
+			add("challenger", 0.080)
+		}
+		if i >= 5 {
+			add("boundary", 0.080) // A lead of exactly 0.001 must never win.
+		}
+		if i == 9 {
+			a.checkRecord(tx, i)
+			if len(s.Looks) != 2 || s.holder().EditorID != "holder" {
+				t.Fatalf("expected only the boundary check and no new record, got %+v", s.holder())
+			}
+			if l := s.Looks[lookKey("boundary", "holder", 5)]; l == nil || l.P < 0.5 {
+				t.Fatalf("a lead equal to the margin should fail the test, got %+v", l)
+			}
+			race := a.recordRace(s, a.computeBoard(s), 0)
+			if len(race.Rows) != 2 || !race.Rows[0].Clear || race.Rows[0].Next != 10 || race.Rows[1].Clear {
+				t.Fatalf("only the challenger should be above the margin pending its tenth round: %+v", race.Rows)
+			}
+		}
+	}
+	a.checkRecord(tx, 10)
+	if h := s.holder(); h.EditorID != "challenger" || h.Rounds != 10 || math.Abs(h.Advantage-0.0015) > 1e-12 {
+		t.Fatalf("expected a win on all ten shared rounds, got %+v", h)
+	}
+	if s.Looks[lookKey("challenger", "holder", 5)] != old {
+		t.Fatal("the five-round check was overwritten")
+	}
+}
+
 // Review 33 P1 #1: checkRecord (and recordRace.Clear) MUST apply each contributing round's
 // recorded scale margin rather than the current server process's STET_SCALE, keeping published
 // Advantage in raw gain units across both restart directions and mixed-scale histories.
@@ -526,7 +579,7 @@ func TestReview33RecordUsesPerRoundMarginAcrossRestartsAndMixedScaleHistory(t *t
 	}
 
 	// 1. Exact reviewer repro: 5 settled `nano` rounds with gains 0.0098..0.0102.
-	//    nano margin = 0.030 (no record), standard margin = 0.005 (would falsely award record!).
+	//    nano margin = 0.030 (no record), standard margin = 0.001 (would falsely award record!).
 	//    MUST yield NO record under BOTH STET_SCALE=nano AND STET_SCALE=standard!
 	nanoScales := []string{"nano", "nano", "nano", "nano", "nano"}
 	gains01 := []float64{0.0098, 0.0099, 0.0100, 0.0101, 0.0102}
@@ -554,14 +607,14 @@ func TestReview33RecordUsesPerRoundMarginAcrossRestartsAndMixedScaleHistory(t *t
 		t.Fatalf("standard->nano restart changed record test: standard=(adv=%v,p=%v) nano=(adv=%v,p=%v)", advSS, pSS, advSN, pSN)
 	}
 
-	// 3. Genuinely mixed-scale history: 2 nano (0.030) + 3 standard (0.005) -> effective margin 0.015.
+	// 3. Genuinely mixed-scale history: 2 nano (0.030) + 3 standard (0.001) -> effective margin 0.0126.
 	mixedScales := []string{"nano", "nano", "standard", "standard", "standard"}
-	// 3a. Mean gain 0.012 beats standard's 0.005 but NOT mixed 0.015 -> NO record on either scale, raw Advantage = 0.012!
+	// 3a. Mean gain 0.012 beats the standard margin but falls below the mixed margin.
 	gains12 := []float64{0.0118, 0.0119, 0.0120, 0.0121, 0.0122}
 	awM1S, advM1S, pM1S, clM1S := runCheck(t, "standard", mixedScales, gains12)
 	awM1N, advM1N, pM1N, clM1N := runCheck(t, "nano", mixedScales, gains12)
 	if awM1S || awM1N || clM1S || clM1N {
-		t.Fatalf("mixed history at 0.012 (< 0.015 mixed margin) must not award/clear: std=(%v,%v) nano=(%v,%v)", awM1S, clM1S, awM1N, clM1N)
+		t.Fatalf("mixed history at 0.012 (< 0.0126 mixed margin) must not award/clear: std=(%v,%v) nano=(%v,%v)", awM1S, clM1S, awM1N, clM1N)
 	}
 	if math.Abs(advM1S-0.0120) > 1e-9 || math.Abs(advM1N-advM1S) > 1e-12 || math.Abs(pM1N-pM1S) > 1e-12 {
 		t.Fatalf("mixed history (below) differed across scales: std=(adv=%v,p=%v) nano=(adv=%v,p=%v)", advM1S, pM1S, advM1N, pM1N)

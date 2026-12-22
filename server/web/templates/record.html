@@ -27,7 +27,7 @@
       {{range $race.Rows}}<li><a href="/editors/{{short .ID}}">
         <span class="who"><span class="name">{{.Name}}</span>{{if gt .Version 1}} <span class="by" style="display:inline">v{{.Version}}</span>{{end}}<span class="by">{{.Owner}}{{if .Provisional}} · <span class="q">unranked</span>{{else if not .Ladder}} · off ladder{{end}} · {{.Shared}} shared {{plural .Shared "round" "rounds"}}</span></span>
         <span class="vs" aria-hidden="true">{{if .Shared}}<i class="{{if lt .Mean 0.0}}behind{{else}}ahead{{end}}" style="{{halfw .Mean $d.VsTop}}"></i>{{end}}</span>
-        <span class="val{{if lt .Mean 0.0}} neg{{end}}">{{if .Shared}}{{gain5 .Mean}}<small>{{if lt .Mean 0.0}}behind{{else if eq .Mean 0.0}}level{{else if .Clear}}above margin{{else}}below margin{{end}}</small>{{else}}—{{end}}</span>
+        <span class="val{{if lt .Mean 0.0}} neg{{end}}">{{if .Shared}}{{gain5 .Mean}}<small>{{if lt .Mean 0.0}}behind{{else if eq .Mean 0.0}}level{{else if .Clear}}above margin{{else}}within margin{{end}}</small>{{else}}—{{end}}</span>
         <span class="tests">{{if and .Next (le .Next 10)}}{{template "of" (dict "N" (min .Shared .Next) "Of" .Next)}}{{end}}<span>{{template "nextcheck" .}}{{if .ToGo}} {{.ToGo}} more to go.{{end}}</span></span>
       </a></li>{{end}}
     </ol>

@@ -231,13 +231,36 @@ in every round and tie the rounds together; each of the others runs in one round
 
 ## What the record rule can tell apart
 
-The record changes hands on a one-sided paired test against a margin of 0.005, at looks after
-5, 10, 20 and 40 shared rounds ([the rule](RULES.md#the-record)). How often does a
-challenger with a given true lead over the holder end up with the record? It depends on how
-much two curators' gains differ from round to round, which is not measured yet, so here it is
-at four guesses. The season takes one curator's gain to move by 0.015 from round to round
-(`noise.standard.round_sd`: Season 1's board, scaled by the pilot), which puts the
-difference of two near 0.02 if they move independently.
+**Season 3 at standard scale.** Through round 44, 15 entrant curators had each
+shared at least five rounds with `typeset`. Across 121 paired results, the pooled
+standard deviation of their leads was 0.00401 bits per byte. To measure this,
+subtract each challenger's mean lead from each of its paired differences, sum the
+squares, divide by 121 − 15 and take the square root.
+
+We simulated 200,000 challenges per cell with independent normal differences and
+a standard deviation of 0.004. Each cell gives the chance of winning by the last
+of the [four checks](RULES.md#the-record) at 5, 10, 20 and 40 shared rounds.
+
+| Margin | No true lead | +0.001 | +0.002 | +0.003 | +0.004 |
+|---|---|---|---|---|---|
+| 0.005 | <0.1% | <0.1% | <0.1% | 0.1% | 0.5% |
+| 0.001 | 0.6% | 4.0% | 30.1% | 82.1% | 99.2% |
+
+```sh
+for margin in 0.005 0.001; do
+  uv run --no-project --with numpy --with scipy python tools/record_power.py --sd 0.004 --margin "$margin" --leads 0 0.001 0.002 0.003 0.004 --trials 200000
+done
+```
+
+**What it decided.** From round 46 the standard margin is 0.001. A consistent
+lead of 0.003 now has a good chance of earning the record. An equally strong
+challenger won about 0.6% of simulated challenges. That estimate is per challenger
+and depends on the spread between rounds. It can be higher for noisier pairs.
+
+**Original estimate.** Before the paired spread was measured we simulated the
+provisional 0.005 margin at four assumed spreads. The season assumed one curator's
+gain had a standard deviation of 0.015 between rounds (`noise.standard.round_sd`),
+which puts the difference of two near 0.02 if they move independently.
 
 | Spread between rounds \ true lead | 0 (a copy) | 0.005 | 0.01 | 0.015 | 0.02 | 0.03 | 0.04 |
 |---|---|---|---|---|---|---|---|
@@ -254,8 +277,7 @@ uv run --no-project --with numpy --with scipy python tools/record_power.py --sd 
 twenty-five, inside the 5% the rule allows. A copy of the holder takes it once in a hundred
 tries or less while rounds differ by 0.03 or less, and 1.6 times in a hundred if they
 differ by 0.05. A lead of 0.02, four times the margin, is confirmed nearly always if rounds
-differ by 0.02 or less, and four times in ten if they differ by 0.05. The margin is
-*provisional* until the first rounds measure the spread between them.
+differ by 0.02 or less, and four times in ten if they differ by 0.05.
 
 ## How long a round takes
 
@@ -846,8 +868,6 @@ GPU scoring)*.
   on the **same** filtered pool across multiple independently held-out draws and training seeds.
 - A human-written comprehension signal that passes DataDecide and responds to non-English training
   data (the four twin-context kinds stay at `0%` weight beside the score until one does).
-- How far two curators' gains differ from round to round on the 100%-reasoning score: what the
-  record's margin should be set from.
 - Grades of the same scripts across additional NVIDIA GPU generations (e.g. L40S, RTX 3080/4070)
   and whether the calibrated `0.012 / 0.015` tolerances hold in live rounds.
 - The unedited corpus's score against training tokens, on this exam: the curve a multiplier

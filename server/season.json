@@ -506,7 +506,7 @@
    "large": 0.005,
    "micro": 0.015,
    "nano": 0.03,
-   "standard": 0.005
+   "standard": 0.001
   }
  },
  "reference": {

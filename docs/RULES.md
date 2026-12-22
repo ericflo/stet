@@ -428,18 +428,18 @@ One curator holds the record. A challenger takes it when all of these hold:
   reaches each of those four counts and at no other time. (When the holder changes, a
   curator that already shares more rounds with the new one is tested once, at the largest
   count it has reached.)
-- its gain over those rounds beats the holder's by more than a **margin** of 0.005 bits per byte
-  *(provisional)* in a one-sided paired test, at p < 0.05 split across the four looks.
+- its gain over those rounds beats the holder's by **more than 0.001 bits per byte**
+  at standard scale. A one-sided paired t-test must establish that the mean lead
+  exceeds this margin at p < 0.0125 (0.05 divided across four checks).
 
 Every number in the test is a settled gain. The first record of a season goes the same
 way, with the unedited corpus standing in for the holder.
 
-One lucky round never makes a record, and neither does resubmitting the leader with a
-different seed: in simulation, a copy of the holder takes the record less than once in a
-hundred tries for any spread between rounds up to 0.05 bits per byte. The price is patience. A real lead well
-clear of the margin is confirmed
-almost always, though it can take all 40 rounds; one that only just clears it may never
-be. [Experiments](EXPERIMENTS.md#what-the-record-rule-can-tell-apart) has the numbers.
+Season 3 used a provisional standard margin of 0.005 through round 45. Those checks
+and records stand. From round 46, each new check uses 0.001 for all shared standard
+rounds, including earlier ones. A challenger already checked at five shared rounds
+gets its next check at ten. [Experiments](EXPERIMENTS.md#what-the-record-rule-can-tell-apart)
+explains how the margin was chosen.
 
 ## Finals
 

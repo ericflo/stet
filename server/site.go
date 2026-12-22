@@ -887,7 +887,8 @@ func (a *App) recordRace(st *State, b *Board, limit int) recordRace {
 		if c.ID == holder {
 			continue
 		}
-		var d, excess []float64
+		var d []float64
+		var excess float64
 		for _, e := range of[c.ID] {
 			var diff float64
 			if holder == "" {
@@ -898,12 +899,12 @@ func (a *App) recordRace(st *State, b *Board, limit int) recordRace {
 				continue
 			}
 			d = append(d, diff)
-			excess = append(excess, diff-a.roundMargin(st, e.RoundIdx))
+			excess += a.recordExcess(st, e.RoundIdx, diff)
 		}
 		row := challengerRow{BoardRow: c, Shared: len(d)}
 		if len(d) > 0 {
 			row.Mean = mean(d)
-			row.Clear = mean(excess) > 0
+			row.Clear = excess > 0
 		}
 		if len(d) >= 2 {
 			se := stddev(d) / math.Sqrt(float64(len(d)))

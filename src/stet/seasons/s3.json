@@ -569,7 +569,7 @@
     "margin": {
       "nano": 0.03,
       "micro": 0.015,
-      "standard": 0.005,
+      "standard": 0.001,
       "large": 0.005
     }
   },

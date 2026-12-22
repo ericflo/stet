@@ -18,7 +18,8 @@
       <div class="in">
         <p>{{with $d.Holder}}<a href="/editors/{{short .ID}}"><b>{{.Name}}</b></a> has held the record{{with $d.Since}} since round {{.RoundIdx}}{{end}}.{{else}}Nobody holds the record yet.{{end}}
         A challenger must beat {{if $d.Holder}}the holder{{else}}the unedited pages{{end}} by more than <b>{{f3 $d.Margin}}</b> bits per byte on average. A statistical test checks that margin at {{range $i, $n := $d.Rule.Looks}}{{if $i}}, {{end}}{{$n}}{{end}} shared rounds.</p>
-        {{with $d.Leader}}<p>The rating leader, <b>{{.Name}}</b>, {{if .Shared}}averages <span class="num">{{gain5 .Mean}}</span> bits per byte against {{with $d.Holder}}{{.Name}}{{else}}the unedited pages{{end}} over {{.Shared}} shared {{plural .Shared "round" "rounds"}}.{{if not .Clear}} That falls short of the required margin.{{end}}{{else}}has yet to play a round against the holder.{{end}} {{template "nextcheck" .}}</p>{{end}}
+        {{with $d.Leader}}<p>The rating leader, <b>{{.Name}}</b>, {{if .Shared}}averages <span class="num">{{gain5 .Mean}}</span> bits per byte against {{with $d.Holder}}{{.Name}}{{else}}the unedited pages{{end}} over {{.Shared}} shared {{plural .Shared "round" "rounds"}}.
+        {{if .Clear}}That exceeds the margin. The lead must also pass the statistical test at a scheduled check.{{else}}That does not exceed the required margin.{{end}}{{else}}has yet to play a round against the holder.{{end}} {{template "nextcheck" .}}</p>{{end}}
         <a class="go" href="/record">The race for the record →</a>
       </div>
     </details>

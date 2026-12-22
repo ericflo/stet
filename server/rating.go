@@ -649,6 +649,22 @@ func gainsByRound(entries []entryRow, editorID string) map[int]float64 {
 	return out
 }
 
+// recordExcess measures the lead over the margin in whole units of 0.00001,
+// the precision of settled gains. This keeps an exact tie at zero even when
+// 0.080 - 0.079 rounds slightly above 0.001 in floating point. Scaling every
+// observation by the same factor leaves the paired t-test unchanged.
+func (a *App) recordExcess(s *State, roundIdx int, advantage float64) float64 {
+	margin := a.season.Record.Margin[a.cfg.Scale]
+	if s != nil {
+		if rd := s.Rounds[roundIdx]; rd != nil && rd.Scale != "" {
+			if m, ok := a.season.Record.Margin[rd.Scale]; ok {
+				margin = m
+			}
+		}
+	}
+	return math.Round((advantage - margin) * 1e5)
+}
+
 // checkRecord looks for a new record holder after a round settles.
 //
 // Taking the record means beating the holder head to head, on the rounds both ran, by more
@@ -661,25 +677,14 @@ func gainsByRound(entries []entryRow, editorID string) map[int]float64 {
 //     at that holder. tools/record_power.py simulates what this can and cannot tell apart.
 //   - At a look, the challenger's advantage over the holder (gain minus gain, round by
 //     round) must exceed the season's margin, by a one-sided paired t-test at the season's
-//     alpha divided by the number of looks. The margin is one standard deviation of the
-//     difference between an editor and a trivially different copy of itself, measured.
+//     alpha divided by the number of looks. Each new look uses the current margin for
+//     each contributing round's scale. Completed looks stand when the margin changes.
 //   - Every number in the test is a settled score: the median of established accounts'
 //     grades, which nobody else's grade can move. A round either of them failed in counts
 //     for it as the lowest settled score of that round, or zero (failedGain).
 //
 // The first record goes to the first editor that beats the unedited baseline on the same
 // terms.
-func (a *App) roundMargin(s *State, roundIdx int) float64 {
-	if s != nil {
-		if rd := s.Rounds[roundIdx]; rd != nil && rd.Scale != "" {
-			if m, ok := a.season.Record.Margin[rd.Scale]; ok {
-				return m
-			}
-		}
-	}
-	return a.season.Record.Margin[a.cfg.Scale]
-}
-
 func (a *App) checkRecord(tx *Tx, roundIdx int) {
 	s := tx.s
 	rule := a.season.Record
@@ -712,7 +717,7 @@ func (a *App) checkRecord(tx *Tx, roundIdx int) {
 				continue
 			}
 			raw = append(raw, diff)
-			d = append(d, diff-a.roundMargin(s, e.RoundIdx))
+			d = append(d, a.recordExcess(s, e.RoundIdx, diff))
 		}
 		look := 0
 		for _, l := range rule.Looks {
