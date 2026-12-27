@@ -22,7 +22,7 @@
   "key_bytes": 64,
   "min_letters": 38
  },
- "digest": "b5484dc6f5d8f0a7a8ad9707ba333cb79049522d5ce0d2d484ca0f27e8beca26",
+ "digest": "d0e65ad0e2efe87aa6232f0e91e63336d6506ac41e677c8d1384043cf636c598",
  "draw_grid_seconds": 600,
  "environment": {
   "also": {
@@ -281,7 +281,7 @@
    "tokenizers": "0.23.3",
    "torch": "2.14.0",
    "tqdm": "4.70.1",
-   "transformers": "5.22.2",
+   "transformers": "5.25.1",
    "unidecode": "1.4.0",
    "uvicorn": "0.54.0",
    "vllm": "0.34.0",

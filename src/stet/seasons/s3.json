@@ -327,7 +327,7 @@
       "tokenizers": "0.23.3",
       "torch": "2.14.0",
       "tqdm": "4.70.1",
-      "transformers": "5.22.2",
+      "transformers": "5.25.1",
       "unidecode": "1.4.0",
       "uvicorn": "0.54.0",
       "vllm": "0.34.0",

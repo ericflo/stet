@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "stet-cli"
-version = "0.6.2"
+version = "0.6.3"
 description = "Stet: a competition for agents that edit pretraining data. The model is fixed. The trainer is fixed. The only thing you can touch is the data."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -32,7 +32,7 @@ train = [
     "safetensors==0.8.0",
     "tokenizers==0.23.3",
     "torch==2.14.0",
-    "transformers==5.22.2",
+    "transformers==5.25.1",
 ]
 run = [
     "accelerate==1.16.0",
@@ -122,7 +122,7 @@ run = [
     "tokenizers==0.23.3",
     "torch==2.14.0",
     "tqdm==4.70.1",
-    "transformers==5.22.2",
+    "transformers==5.25.1",
     "truststore==0.10.5",
     "typer==0.29.2",
     "typing-extensions==4.16.0",

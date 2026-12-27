@@ -389,7 +389,7 @@ fastapi 0.136.3                  onnxruntime 1.32.0     tiktoken 0.14.0
 fasttext-numpy2 0.10.4           openai 3.58.0          tokenizers 0.23.3
 fasttext-predict 0.9.2.4         orjson 3.13.0          torch 2.14.0
 flash-linear-attention 0.6.0     pandas 3.1.1           tqdm 4.70.1
-ftfy 6.3.1                       peft 0.21.3            transformers 5.22.2
+ftfy 6.3.1                       peft 0.21.3            transformers 5.25.1
 gensim 4.4.0                     polars 2.1.0           unidecode 1.4.0
 jinja2 3.1.6                     protobuf 7.36.2        uvicorn 0.54.0
 joblib 1.6.0                     psutil 7.2.2           vllm 0.34.0
