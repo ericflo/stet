@@ -49,6 +49,19 @@ steps:
       - VIRTUAL_ENV=/tmp/stet-venv uv pip install -e '.[dev]'
       - export PATH=/tmp/stet-venv/bin:$$PATH
       - ruff check src tests tools examples
+      # Resolve the full NVIDIA install before publishing the wheel. Match the
+      # installer's single setuptools override without downloading GPU wheels.
+      - |-
+        set -eu
+        printf '%s\n' 'setuptools==84.2.1' > /tmp/stet-cuda-overrides.txt
+        uv pip compile pyproject.toml --extra run --extra cuda --python-version 3.13 \
+          --overrides /tmp/stet-cuda-overrides.txt --no-annotate --no-header -o /tmp/stet-cuda.txt
+        if grep -q '^orjson==' /tmp/stet-cuda.txt; then
+          echo 'An upstream dependency reintroduced orjson' >&2
+          exit 1
+        fi
+        uv pip install --python /tmp/stet-venv/bin/python --constraints /tmp/stet-cuda.txt meteorjson meteorjson-orjson
+        python -I -c 'import orjson, meteorjson; assert orjson is meteorjson and orjson.loads(orjson.dumps([1])) == [1]'
       - python -m pytest -q
     backend_options:
       kubernetes:

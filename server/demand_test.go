@@ -460,7 +460,7 @@ done
 	if err != nil || strings.Count(logCUDA, "stet-cli[run,cuda]") != 2 || strings.Count(logCUDA, "--overrides ") != 2 {
 		t.Fatalf("CUDA upgrade: %v\n%s", err, logCUDA)
 	}
-	constraints = strings.ReplaceAll(constraints, "vllm==0.34.0 ", "vllm==0.35.0 ")
+	constraints = strings.ReplaceAll(constraints, "vllm==0.36.0 ", "vllm==0.37.0 ")
 	if err, log := runStub(t, nil, false); err != nil || strings.Contains(log, "--overrides") {
 		t.Fatalf("override leaked to a different vLLM release: %v\n%s", err, log)
 	}

@@ -1782,12 +1782,12 @@ else
   else
     wget -qO "$TMP/constraints.txt" "{{.Base}}/constraints.txt"
   fi
-  # vLLM 0.34's wheel caps setuptools below 81 on Python 3.13. Keep the
-  # season's patched version for this tested pair, including during prefetch.
+  # vLLM 0.36's wheel caps setuptools below 81 on Python 3.13. Keep the
+  # season's patched version for this pair, including during prefetch.
   # Other seasons and non-CUDA installs use ordinary dependency resolution.
   install_stet() {
     if [ "$EXTRAS" = "run,cuda" ] &&
-       grep -q '^vllm==0\.34\.0 ' "$TMP/constraints.txt" &&
+       grep -q '^vllm==0\.36\.0 ' "$TMP/constraints.txt" &&
        grep -qx 'setuptools==84\.2\.1' "$TMP/constraints.txt"; then
       printf '%s\n' 'setuptools==84.2.1' > "$TMP/cuda-overrides.txt"
       set -- "$@" --overrides "$TMP/cuda-overrides.txt"

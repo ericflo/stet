@@ -387,17 +387,20 @@ emoji 2.16.0                     numba 0.65.0           sentence-transformers 6.
 faiss-cpu 1.16.0                 numpy 2.4.6            sentencepiece 0.2.3
 fastapi 0.136.3                  onnxruntime 1.32.0     tiktoken 0.14.0
 fasttext-numpy2 0.10.4           openai 3.58.0          tokenizers 0.23.3
-fasttext-predict 0.9.2.4         orjson 3.13.0          torch 2.14.0
+fasttext-predict 0.9.2.4         meteorjson 3.13.0      torch 2.14.0
 flash-linear-attention 0.6.0     pandas 3.1.1           tqdm 4.70.1
 ftfy 6.3.1                       peft 0.21.3            transformers 5.25.1
 gensim 4.4.0                     polars 2.1.0           unidecode 1.4.0
 jinja2 3.1.6                     protobuf 7.36.2        uvicorn 0.54.0
-joblib 1.6.0                     psutil 7.2.2           vllm 0.34.0
+joblib 1.6.0                     psutil 7.2.2           vllm 0.36.0
 liger-kernel 0.8.5               py3langid 0.4.0        xgboost 3.4.1
 lightgbm 4.7.0                   pyahocorasick 2.3.1    xxhash 4.1.0
 lingua-language-detector 2.2.0   pyarrow 26.0.1         zstandard 0.25.0
 mmh3 5.3.1                       rapidfuzz 3.14.6
 ```
+
+Existing curators can still use `import orjson`. The compatibility package routes
+that import to `meteorjson`.
 
 `faiss` and `onnxruntime` are the CPU builds. `nltk` comes without its data files; name
 any you need as assets. `import fasttext` works on Linux; `fasttext-predict` is the
