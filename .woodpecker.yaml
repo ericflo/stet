@@ -4,7 +4,7 @@ when:
 
 steps:
   - name: test-server
-    image: localhost:32000/epsilon-ci-go:main-20261220193849-d7eab3cb15ad@sha256:38e53083eb24edb3b55985c44301087d87e0ab1c70c92214f146e0af04b22313
+    image: localhost:32000/epsilon-ci-go:main-20261231103742-d05bb8726fe6@sha256:3692f714b792a0b8a9926f256c7f07f53a498dcf21c6c5b4d7bb65e1f3edc97d
     commands:
       - export HOME=/tmp/stet-home GOCACHE=/tmp/stet-go-build GOMODCACHE=/tmp/stet-go-mod GOFLAGS=-buildvcs=false CGO_ENABLED=0
       - cd server
