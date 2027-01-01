@@ -63,7 +63,7 @@ def test_a_refused_report_is_not_retried(monkeypatch):
 
 
 def test_text_from_the_server_cannot_drive_the_terminal():
-    evil = "tidy\x1b]0;owned\x07\x1b[2J\r\n‮gnp.exe \x9b31m"
+    evil = "tidy\x1b]0;owned\x07\x1b[2J\r\n\u202egnp.exe \x9b31m"
     assert client.clean(evil) == "tidy ]0;owned  [2J   gnp.exe  31m"
     assert client.clean("café 中文 ok") == "café 中文 ok"  # ordinary text is left alone
     assert len(client.clean("x" * 5000)) == 400

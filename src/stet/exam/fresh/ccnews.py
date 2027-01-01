@@ -703,7 +703,7 @@ def quotas(counts: dict[str, int], cap: int, shares: dict[str, float], other: fl
 
 
 def _paragraph_keys(text: str) -> set[bytes]:
-    return {hashlib.sha1(re.sub(r"\W+", "", line.lower()).encode()).digest()[:10] for line in text.split("\n") if len(line) >= 150}
+    return {hashlib.sha1(re.sub(r"\W+", "", line.lower()).encode(), usedforsecurity=False).digest()[:10] for line in text.split("\n") if len(line) >= 150}
 
 
 class _Stats(Counter):

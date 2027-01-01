@@ -182,7 +182,7 @@ def unpack_harness(task: Task) -> Path:
         raise RuntimeError("harness.tar.zst is not in the bundle: run ./pack.sh before `stet run` or `stet submit`")
     where = task.scratch / "harness"
     with open(archive, "rb") as f, zstandard.ZstdDecompressor().stream_reader(f) as z, tarfile.open(fileobj=z, mode="r|") as tar:
-        tar.extractall(where, filter="tar")
+        tar.extractall(where, filter="data")
     return where
 
 
