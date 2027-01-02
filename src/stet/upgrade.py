@@ -150,19 +150,35 @@ def is_grade_only(prefix: str | Path | None = None) -> bool:
     return False
 
 
+def _installer_origin(url: str) -> tuple[str, str, int]:
+    at = urllib.parse.urlsplit(url)
+    # Compare whole hostnames. Never allow a username to disguise the server.
+    local = at.scheme == "http" and at.hostname in ("localhost", "127.0.0.1")
+    if not at.hostname or at.username is not None or not (at.scheme == "https" or local):
+        raise OSError("will not fetch an installer from this address: not https or invalid host")
+    port = at.port if at.port is not None else (80 if local else 443)
+    return at.scheme, at.hostname, port
+
+
+class _InstallerRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # An installer will run unattended. Check every hop *before* asking the
+        # next server, including same-host port changes and loopback development.
+        current = _installer_origin(req.full_url)
+        target = _installer_origin(newurl)
+        canonical = (req.full_url == "https://stetrun.com/install.sh"
+                     and newurl == "https://www.stetrun.com/install.sh")
+        if current != target and not canonical:
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def fetch_installer(site: str) -> bytes:
-    # The host is compared whole: "http://localhost.example" and "http://127.0.0.1@example" are not this machine.
-    try:
-        at = urllib.parse.urlsplit(site)
-        scheme, host = at.scheme, at.hostname
-    except ValueError:
-        scheme, host = "", None
-    if not (scheme == "https" and host) and not (scheme == "http" and host in ("localhost", "127.0.0.1")):
-        raise OSError(f"will not fetch an installer from {site!r}: not https")
+    _installer_origin(site)
     from .client import USER_AGENT
 
     req = urllib.request.Request(site.rstrip("/") + "/install.sh", headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=60) as r:
+    with urllib.request.build_opener(_InstallerRedirect()).open(req, timeout=60) as r:
         blob = r.read(INSTALLER_LIMIT + 1)
     if len(blob) > INSTALLER_LIMIT or not blob.startswith(b"#!/bin/sh"):
         raise OSError("what the site sent is not the installer")

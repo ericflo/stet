@@ -1,7 +1,10 @@
 """A verifier left running keeps itself current, between jobs, unless it is told not to."""
 
 import argparse
+import io
 import sys
+import urllib.request
+from email.message import Message
 
 import pytest
 
@@ -151,10 +154,10 @@ def test_an_installer_is_only_fetched_over_tls_and_only_if_it_is_one(monkeypatch
         def __exit__(self, *a):
             return False
 
-    monkeypatch.setattr(upgrade.urllib.request, "urlopen", lambda req, timeout=0: Answer(b"<html>not found</html>"))
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", lambda self, req, timeout=0: Answer(b"<html>not found</html>"))
     with pytest.raises(OSError, match="not the installer"):
         upgrade.fetch_installer("https://site.test")
-    monkeypatch.setattr(upgrade.urllib.request, "urlopen", lambda req, timeout=0: Answer(b"#!/bin/sh\nset -eu\n"))
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", lambda self, req, timeout=0: Answer(b"#!/bin/sh\nset -eu\n"))
     assert upgrade.fetch_installer("https://site.test").startswith(b"#!/bin/sh")
     # plain http is for this machine alone, and a name that only begins like it is another machine
     for mine in ("http://localhost", "http://localhost:8000/", "http://127.0.0.1:8000"):
@@ -163,6 +166,53 @@ def test_an_installer_is_only_fetched_over_tls_and_only_if_it_is_one(monkeypatch
                   "http://127.0.0.10", "ftp://localhost", "https://", "localhost"):  # fmt: skip
         with pytest.raises(OSError, match="not https"):
             upgrade.fetch_installer(other)
+
+
+@pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+@pytest.mark.parametrize("destination", [
+    "https://other.invalid/install.sh", "http://site.test/install.sh",
+    "https://site.test:8443/install.sh", "https://user@site.test/install.sh",
+    "http://localhost/install.sh", "ftp://site.test/install.sh",
+])
+def test_installer_checks_every_redirect_before_sending(monkeypatch, code, destination):
+    seen = []
+    monkeypatch.setattr(urllib.request, "getproxies", lambda: {})
+
+    def respond(self, req):
+        seen.append(req.full_url)
+        assert len(seen) <= 2
+        headers = Message()
+        headers["Location"] = "/mirror" if len(seen) == 1 else destination
+        response = urllib.response.addinfourl(io.BytesIO(), headers, req.full_url, code)
+        response.msg = "Moved"
+        return response
+
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", respond)
+    monkeypatch.setattr(urllib.request.HTTPHandler, "http_open", respond)
+    monkeypatch.setattr(urllib.request.FTPHandler, "ftp_open", respond)
+    with pytest.raises(OSError):
+        upgrade.fetch_installer("https://site.test")
+    assert seen == ["https://site.test/install.sh", "https://site.test/mirror"]
+
+
+def test_installer_accepts_the_official_canonical_url(monkeypatch):
+    seen = []
+    monkeypatch.setattr(urllib.request, "getproxies", lambda: {})
+
+    def respond(self, req):
+        seen.append(req.full_url)
+        assert len(seen) <= 2
+        headers = Message()
+        if len(seen) == 1:
+            headers["Location"] = "https://www.stetrun.com/install.sh"
+        code = 308 if len(seen) == 1 else 200
+        response = urllib.response.addinfourl(io.BytesIO(b"#!/bin/sh\n"), headers, req.full_url, code)
+        response.msg = "Moved" if code == 308 else "OK"
+        return response
+
+    monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", respond)
+    assert upgrade.fetch_installer("https://stetrun.com") == b"#!/bin/sh\n"
+    assert seen == ["https://stetrun.com/install.sh", "https://www.stetrun.com/install.sh"]
 
 
 def test_a_checkout_is_not_something_the_installer_made():
