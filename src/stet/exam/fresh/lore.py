@@ -30,6 +30,7 @@ from __future__ import annotations
 import calendar
 import gzip
 import hashlib
+import io
 import re
 import time
 import urllib.error
@@ -37,6 +38,9 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from collections import Counter
+
+from defusedxml import ElementTree as safe_xml
+from defusedxml.common import DefusedXmlException
 
 from . import GAP, UA, Doc
 
@@ -118,14 +122,29 @@ _T = "{http://purl.org/syndication/thread/1.0}"
 # --- the archive ----------------------------------------------------------------------------------------
 
 
+# A page is at most 200 messages. Leave room for large patch series
+# while bounding both compressed input and the expanded XML in memory.
+_MAX_PAGE_BYTES = 128 * 1024 * 1024
+
+
+def _read_page(stream) -> bytes:
+    body = stream.read(_MAX_PAGE_BYTES + 1)
+    if len(body) > _MAX_PAGE_BYTES:
+        raise ValueError("lore feed exceeds the page size limit")
+    return body
+
+
 def get_atom(url: str, params: dict, tries: int = 4, pause: float = 5.0) -> bytes:
     """GET a feed from the archive, compressed on the way; a search that finds nothing is a 404."""
     req = urllib.request.Request(f"{url}?{urllib.parse.urlencode(params)}", headers={**UA, "Accept-Encoding": "gzip"})
     for i in range(tries):
         try:
             with urllib.request.urlopen(req, timeout=120) as r:
-                body = r.read()
-                return gzip.decompress(body) if r.headers.get("Content-Encoding") == "gzip" else body
+                body = _read_page(r)
+                if r.headers.get("Content-Encoding", "").lower() == "gzip":
+                    with gzip.GzipFile(fileobj=io.BytesIO(body)) as decoded:
+                        return _read_page(decoded)
+                return body
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 return b""
@@ -159,11 +178,18 @@ _ENTRY = re.compile(rb"<entry[\s>].*?</entry>", re.S)
 _FEED = re.compile(rb"\s*(?:<\?xml[^>]*\?>\s*)?(<feed\b[^>]*>)")
 
 
+def _parse_atom(data: bytes) -> ET.Element:
+    try:
+        return safe_xml.fromstring(data, forbid_dtd=True)
+    except DefusedXmlException as exc:
+        raise ET.ParseError("unsupported declaration in Atom feed") from exc
+
+
 def _elements(feed: bytes) -> list:
     """The feed's entries. A feed that is not XML as a whole (one message with a character XML
     does not allow is enough) gives those of its entries that are, each read on its own."""
     try:
-        return list(ET.fromstring(feed).iter(f"{_A}entry"))
+        return list(_parse_atom(feed).iter(f"{_A}entry"))
     except ET.ParseError:
         pass
     head = _FEED.match(feed)
@@ -172,7 +198,7 @@ def _elements(feed: bytes) -> list:
     out = []
     for m in _ENTRY.finditer(feed):
         try:
-            out += ET.fromstring(head.group(1) + m.group(0) + b"</feed>").iter(f"{_A}entry")
+            out += _parse_atom(head.group(1) + m.group(0) + b"</feed>").iter(f"{_A}entry")
         except ET.ParseError:
             continue
     return out

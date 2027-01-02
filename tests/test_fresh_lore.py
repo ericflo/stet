@@ -237,3 +237,32 @@ def test_subjects_and_diffs_are_read():
     assert message == "Why.\n\nSigned-off-by: A <a@example.org>"
     assert rest.startswith("---\n a.txt | 2 +-\n\ndiff --git") and rest.endswith("--- \n+two\n three\n\\ No newline at end of file")
     assert lore.split("No diff here.\n") is None
+
+
+def test_reject_document_type():
+    for encoding in ("utf-8", "utf-16"):
+        data = "<!DOCTYPE feed><feed><entry/></feed>".encode(encoding)
+        with pytest.raises(lore.ET.ParseError):
+            lore._parse_atom(data)
+        assert lore._elements(data) == []
+
+
+def test_transport_and_expansion_limits(monkeypatch):
+    import gzip
+    import io
+
+    monkeypatch.setattr(lore, "_MAX_PAGE_BYTES", 1024)
+
+    def read(payload, encoding=""):
+        response = io.BytesIO(payload)
+        response.headers = {"Content-Encoding": encoding}
+        monkeypatch.setattr(lore.urllib.request, "urlopen", lambda *a, **kw: response)
+        return lore.get_atom("https://example.org", {}, tries=1)
+
+    body = b"x" * 1024
+    assert read(body) == body
+    assert read(gzip.compress(body), "gzip") == body
+    with pytest.raises(ValueError, match="page size"):
+        read(body + b"x")
+    with pytest.raises(ValueError, match="page size"):
+        read(gzip.compress(body + b"x"), "gzip")
