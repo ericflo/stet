@@ -34,6 +34,7 @@ import urllib.request
 from collections import Counter, defaultdict
 from importlib import resources
 
+from ..._transport import open_api
 from ...spec import prf_u64
 from ..items import Item
 from . import Doc
@@ -1134,7 +1135,7 @@ def _verify_endpoint_model(url: str, repo: str, rev: str, headers: dict[str, str
     models_url = f"{_base_v1_url(url)}/models"
     req = urllib.request.Request(models_url, headers=headers, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=30) as r:
+        with open_api(req, timeout=30) as r:
             payload = json.loads(r.read())
     except Exception as exc:
         raise RuntimeError(
@@ -1217,7 +1218,7 @@ def _generate_via_endpoint(
             "stop": ["<|im_end|>", "\n\n\n"],
         }).encode()
         req = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
-        with urllib.request.urlopen(req, timeout=300) as r:
+        with open_api(req, timeout=300) as r:
             data = json.loads(r.read())
         choices = sorted(data["choices"], key=lambda c: int(c.get("index", 0)))
         outs.extend(c.get("text", "") for c in choices)
@@ -1282,7 +1283,7 @@ def _generate_via_chat_endpoint(
                 raise RuntimeError("aborted after earlier reasoning synthesis failure")
             try:
                 req = urllib.request.Request(endpoint, data=raw, headers=headers, method="POST")
-                with urllib.request.urlopen(req, timeout=180) as r:
+                with open_api(req, timeout=180) as r:
                     data = json.loads(r.read())
                 choices = data.get("choices") if isinstance(data, dict) else None
                 if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):

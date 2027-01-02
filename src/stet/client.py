@@ -17,6 +17,7 @@ import urllib.request
 from pathlib import Path
 
 from . import __version__
+from ._transport import open_api
 from .data import USER_AGENT, FetchError, api_base, cache_dir
 from .keys import Key, config_dir, create_key, key_path, load_key
 from .project import MAX_BUNDLE_BYTES, NAME_RE, unzstd
@@ -66,7 +67,7 @@ def request(method: str, path: str, body=None, key: Key | None = None, raw: bool
         headers.update(key.headers(method, path, data))
     req = urllib.request.Request(api_base() + path, data=data if method != "GET" else None, method=method, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with open_api(req, timeout=timeout) as r:
             payload = r.read(limit + 1)
             promised = str((getattr(r, "headers", None) or {}).get("Content-Length") or "")
     except urllib.error.HTTPError as e:

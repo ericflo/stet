@@ -138,6 +138,13 @@ before it runs, checked against their hashes, and kept in a cache that is trimme
 minutes at the official scale, plus the download. Runs start as soon as the round is
 drawn.
 
+A hash tells you which file an entrant chose. Treat its contents as untrusted.
+Keep curator assets inside the sandbox. In particular, the pinned LightGBM 4.7.0
+has a [model-loading advisory](https://github.com/advisories/GHSA-fhjh-xqqj-cjf5).
+Do not load a participant's model in a host process to inspect it or compute
+feature contributions. The organiser's verifier does not need to do either.
+The same rule applies to images and custom preprocessing from a submission.
+
 ### Becoming established
 
 Scores are made from the work of **established** accounts: 5 grades that agreed with
